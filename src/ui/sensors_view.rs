@@ -1,0 +1,177 @@
+use std::sync::Arc;
+use eframe::egui::{self, Frame, RichText, ScrollArea, Ui};
+use parking_lot::RwLock;
+
+use crate::buffer::store::MetricStore;
+use crate::collector::lhm_client::SensorSource;
+use crate::ui::translation::tr;
+use crate::ui::{theme, widgets};
+
+pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
+    let (snap, lang) = {
+        let r = store.read();
+        (r.lhm_sensors.clone(), r.language)
+    };
+    let ctx = ui.ctx().clone();
+
+    Frame::NONE
+        .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
+        .show(ui, |ui| {
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.label(
+                    RichText::new(tr(lang, "sensors_title"))
+                        .color(theme::text_primary(&ctx))
+                        .size(theme::TYPE_KPI)
+                        .strong(),
+                );
+                let source_text = match snap.source {
+                    SensorSource::ExternalWeb => tr(lang, "sensors_src_ext_web"),
+                    SensorSource::ExternalNoWeb => tr(lang, "sensors_src_ext_noweb"),
+                    SensorSource::Helper => tr(lang, "sensors_src_helper"),
+                    SensorSource::None => tr(lang, "sensors_subtitle"),
+                };
+                ui.label(
+                    RichText::new(source_text)
+                        .color(theme::text_secondary(&ctx))
+                        .size(theme::TYPE_META),
+                );
+                ui.add_space(14.0);
+
+                let has_any = !snap.fans.is_empty()
+                    || !snap.voltages.is_empty()
+                    || !snap.disks.is_empty()
+                    || snap.memory_temp.is_some()
+                    || snap.battery.is_some();
+
+                if !has_any {
+                    let empty_key = if snap.source == SensorSource::ExternalNoWeb {
+                        "sensors_src_ext_noweb"
+                    } else {
+                        "sensors_empty"
+                    };
+                    widgets::card(ui, &ctx, |ui| {
+                        ui.label(
+                            RichText::new(tr(lang, empty_key))
+                                .color(theme::text_secondary(&ctx))
+                                .size(theme::TYPE_BODY),
+                        );
+                    });
+                    return;
+                }
+
+                if !snap.disks.is_empty() {
+                    sensor_section(ui, &ctx, tr(lang, "sensors_smart"), tr(lang, "sensors_smart_sub"), |ui| {
+                        for d in &snap.disks {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&d.name).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let mut parts = Vec::new();
+                                    if d.temp > 0.0 {
+                                        parts.push(format!("{:.0} °C", d.temp));
+                                    }
+                                    if let Some(life) = d.life_pct {
+                                        parts.push(format!("{}: {:.0}%", tr(lang, "sensors_life"), life));
+                                    }
+                                    if let Some(r) = d.total_read_gb {
+                                        parts.push(format!("R: {:.0} GB", r));
+                                    }
+                                    if let Some(w) = d.total_written_gb {
+                                        parts.push(format!("W: {:.0} GB", w));
+                                    }
+                                    ui.label(RichText::new(parts.join("   ")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+
+                if !snap.fans.is_empty() {
+                    sensor_section(ui, &ctx, tr(lang, "sensors_fans"), tr(lang, "sensors_fans_sub"), |ui| {
+                        for f in &snap.fans {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{} ({})", f.name, f.hardware)).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{:.0} RPM", f.rpm)).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY).strong());
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+
+                if snap.memory_temp.is_some() || snap.battery.is_some() {
+                    sensor_section(ui, &ctx, tr(lang, "sensors_misc"), tr(lang, "sensors_misc_sub"), |ui| {
+                        if let Some(mt) = snap.memory_temp {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(tr(lang, "sensors_ram_temp")).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{:.1} °C", mt)).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY).strong());
+                                });
+                            });
+                        }
+                        if let Some(ref bat) = snap.battery {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&bat.name).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let mut parts = Vec::new();
+                                    if let Some(pct) = bat.charge_pct {
+                                        parts.push(format!("{:.0}%", pct));
+                                    }
+                                    if let Some(w) = bat.charge_rate_w {
+                                        parts.push(format!("{:.1} W", w));
+                                    }
+                                    if let Some(v) = bat.voltage_v {
+                                        parts.push(format!("{:.2} V", v));
+                                    }
+                                    ui.label(RichText::new(parts.join("   ")).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY).strong());
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+
+                if !snap.voltages.is_empty() {
+                    sensor_section(ui, &ctx, tr(lang, "sensors_voltages"), tr(lang, "sensors_voltages_sub"), |ui| {
+                        let cols = if ui.available_width() >= 640.0 { 2 } else { 1 };
+                        let col_w = (ui.available_width() - 20.0 * (cols - 1) as f32) / cols as f32;
+                        for chunk in snap.voltages.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                for (idx, v) in chunk.iter().enumerate() {
+                                    ui.allocate_ui(egui::vec2(col_w, 20.0), |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&v.name).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(format!("{:.3} V", v.volts)).color(theme::text_secondary(&ctx)).size(theme::TYPE_BODY));
+                                            });
+                                        });
+                                    });
+                                    if idx < chunk.len() - 1 {
+                                        ui.add_space(20.0);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        });
+}
+
+fn sensor_section(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    title: &str,
+    subtitle: &str,
+    content: impl FnOnce(&mut Ui),
+) {
+    widgets::card(ui, ctx, |ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).color(theme::text_primary(ctx)).size(theme::TYPE_TITLE).strong());
+            ui.label(RichText::new(subtitle).color(theme::text_secondary(ctx)).size(theme::TYPE_META));
+            ui.add_space(10.0);
+            content(ui);
+        });
+    });
+}

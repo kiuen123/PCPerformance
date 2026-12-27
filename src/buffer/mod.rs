@@ -1,0 +1,161 @@
+pub mod history;
+pub mod store;
+
+/// Generic fixed-capacity ring buffer for time-series data.
+///
+/// When the buffer reaches capacity, new items overwrite the oldest entries.
+/// Provides ordered iteration from oldest to newest.
+
+/// A fixed-capacity circular buffer that overwrites oldest entries when full.
+#[derive(Clone)]
+pub struct RingBuffer<T> {
+    data: Vec<Option<T>>,
+    capacity: usize,
+    head: usize, // next write position
+    len: usize,
+}
+
+impl<T: Clone> RingBuffer<T> {
+    /// Create a new ring buffer with the given capacity.
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "RingBuffer capacity must be > 0");
+        let mut data = Vec::with_capacity(capacity);
+        data.resize_with(capacity, || None);
+        Self {
+            data,
+            capacity,
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Push a new item into the buffer, overwriting the oldest if full.
+    pub fn push(&mut self, item: T) {
+        self.data[self.head] = Some(item);
+        self.head = (self.head + 1) % self.capacity;
+        if self.len < self.capacity {
+            self.len += 1;
+        }
+    }
+
+    /// Get the most recently pushed item.
+    pub fn last(&self) -> Option<&T> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = if self.head == 0 {
+            self.capacity - 1
+        } else {
+            self.head - 1
+        };
+        self.data[idx].as_ref()
+    }
+
+    /// Return items in chronological order (oldest first).
+    pub fn iter_ordered(&self) -> impl Iterator<Item = &T> {
+        let start = if self.len < self.capacity {
+            0
+        } else {
+            self.head
+        };
+
+        let cap = self.capacity;
+        let len = self.len;
+        let data = &self.data;
+
+        (0..len).filter_map(move |i| {
+            let idx = (start + i) % cap;
+            data[idx].as_ref()
+        })
+    }
+
+    /// Return items as a Vec of (index, &T) in chronological order.
+    /// Useful for chart rendering where you need sequential indices.
+    pub fn to_vec(&self) -> Vec<&T> {
+        self.iter_ordered().collect()
+    }
+
+    /// Current number of items in the buffer.
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer is empty.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Maximum capacity of the buffer.
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Clear all items from the buffer.
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        for slot in self.data.iter_mut() {
+            *slot = None;
+        }
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_push_and_last() {
+        let mut buf = RingBuffer::new(3);
+        buf.push(1);
+        assert_eq!(buf.last(), Some(&1));
+        buf.push(2);
+        assert_eq!(buf.last(), Some(&2));
+        buf.push(3);
+        assert_eq!(buf.last(), Some(&3));
+        // Now full, next push overwrites oldest
+        buf.push(4);
+        assert_eq!(buf.last(), Some(&4));
+        assert_eq!(buf.len(), 3);
+    }
+
+    #[test]
+    fn test_iter_ordered() {
+        let mut buf = RingBuffer::new(3);
+        buf.push(1);
+        buf.push(2);
+        buf.push(3);
+        let items: Vec<_> = buf.iter_ordered().cloned().collect();
+        assert_eq!(items, vec![1, 2, 3]);
+
+        buf.push(4);
+        let items: Vec<_> = buf.iter_ordered().cloned().collect();
+        assert_eq!(items, vec![2, 3, 4]);
+
+        buf.push(5);
+        let items: Vec<_> = buf.iter_ordered().cloned().collect();
+        assert_eq!(items, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn test_empty() {
+        let buf: RingBuffer<i32> = RingBuffer::new(5);
+        assert!(buf.is_empty());
+        assert_eq!(buf.last(), None);
+        assert_eq!(buf.len(), 0);
+    }
+
+    #[test]
+    fn test_clear() {
+        let mut buf = RingBuffer::new(3);
+        buf.push(1);
+        buf.push(2);
+        buf.clear();
+        assert!(buf.is_empty());
+        assert_eq!(buf.last(), None);
+    }
+}

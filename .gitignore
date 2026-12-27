@@ -1,0 +1,15 @@
+# Build output
+/target/
+/lhm_helper/bin/
+/lhm_helper/bin_out/
+/lhm_helper/obj/
+
+# Machine-specific
+*.lnk
+*.old
+
+# Local AI tooling
+/.claude/
+/.codegraph/
+/.mcp.json
+/codegraph.json
