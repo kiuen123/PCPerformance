@@ -6,6 +6,7 @@ pub mod gpu_proc;
 pub mod disk;
 pub mod disk_collector;
 pub mod network;
+pub mod net_proc;
 pub mod ports;
 pub mod process;
 pub mod lhm_client;
@@ -15,12 +16,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use chrono::Utc;
 use parking_lot::RwLock;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
-use crate::buffer::history::{self, HistoryRecord, TopProcessSnap};
-use crate::buffer::store::{MetricStore, ActiveTab};
+use crate::alerts::{AlertEngine, AlertInput};
+use crate::buffer::history;
+use crate::buffer::store::{ActiveTab, MetricStore, MAX_ALERTS};
+use crate::leak::LeakDetector;
+use crate::tray;
 use crate::buffer::RingBuffer;
 use crate::utils::{DataPoint, SystemInfo};
 use self::gpu::GpuCollector;
@@ -28,6 +31,7 @@ use self::network::NetworkCollector;
 use self::lhm_client::LhmClient;
 
 /// How often history records older than 30 days are dropped.
+const HISTORY_INTERVAL_SECS: u64 = 10;
 const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Hardware name reduced to lowercase letters and digits, for comparing names across sources.
@@ -101,6 +105,9 @@ pub fn start_collector_thread(
         let mut network_collector = NetworkCollector::new();
         let mut gpu_proc_collector = gpu_proc::GpuProcCollector::new();
         let mut disk_collector = disk_collector::PlatformDiskCollector::new();
+        let mut process_sampler = process::ProcessSampler::new();
+        let mut leak_detector = LeakDetector::default();
+        let mut alert_engine = AlertEngine::default();
         let mut last_gpu_by_pid: HashMap<u32, f32> = HashMap::new();
         let mut disks = sysinfo::Disks::new_with_refreshed_list();
         let mut components = sysinfo::Components::new_with_refreshed_list();
@@ -117,7 +124,8 @@ pub fn start_collector_thread(
         loop {
             let tick_start = Instant::now();
             let elapsed_time = start_time.elapsed().as_secs_f64();
-            let current_tab = store.read().active_tab;
+            // In the notification area nothing is visible, so tab-specific work is skipped
+            let current_tab = if tray::is_window_hidden() { ActiveTab::Settings } else { store.read().active_tab };
 
             // Tier 1: CPU and RAM metrics (every 1s)
             sys.refresh_cpu_usage();
@@ -146,96 +154,63 @@ pub fn start_collector_thread(
                 network::store_network(&mut w_store, interfaces, elapsed_time);
             }
 
+            // CPU % and byte rates are deltas since the last sample, so processes are measured at most
+            // once per tick
+            let mut procs = None;
+
             // Execute any queued process actions immediately
-            // CPU % is a delta since the last refresh, so processes are measured at most once per tick
-            let mut processes_fresh = false;
             let actions = std::mem::take(&mut store.write().pending_process_actions);
             if !actions.is_empty() {
-                sys.refresh_processes(ProcessesToUpdate::All, true);
-                processes_fresh = true;
+                let mut list = process_sampler.sample(&mut sys, &last_gpu_by_pid);
                 let error = process::execute_actions(&sys, actions);
                 // Only drop the processes that are gone
                 sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-                let procs = process::collect_processes(&sys, &last_gpu_by_pid);
+                list.retain(|p| sys.process(sysinfo::Pid::from_u32(p.pid)).is_some());
                 let mut w_store = store.write();
                 w_store.process_action_error = error;
-                process::store_processes(&mut w_store, procs);
+                process::store_processes(&mut w_store, list.clone());
+                procs = Some(list);
             }
 
-            // Tier 3: Disk & Processes (every 3s)
-            let mut process_list_fresh = false;
-            if tick.is_multiple_of(3) {
-                if current_tab == ActiveTab::Processes || current_tab == ActiveTab::Dashboard || current_tab == ActiveTab::Network {
-                    if !processes_fresh {
-                        sys.refresh_processes(ProcessesToUpdate::All, true);
-                        processes_fresh = true;
-                    }
-                    if current_tab == ActiveTab::Processes || current_tab == ActiveTab::Dashboard {
-                        last_gpu_by_pid = gpu_proc_collector.collect();
-                        let procs = process::collect_processes(&sys, &last_gpu_by_pid);
-                        process::store_processes(&mut store.write(), procs);
-                        process_list_fresh = true;
-                    }
-                    if current_tab == ActiveTab::Network {
-                        let pid_names: HashMap<u32, String> = sys
-                            .processes()
-                            .iter()
-                            .map(|(pid, p)| (pid.as_u32(), p.name().to_string_lossy().to_string()))
-                            .collect();
-                        let port_list = ports::collect_ports(&pid_names);
-                        store.write().ports = port_list;
-                    }
+            // Tier 3: Disk & Processes (every 3s, processes only while they are shown)
+            let list_visible = current_tab == ActiveTab::Processes || current_tab == ActiveTab::Dashboard;
+            let history_due = tick.is_multiple_of(HISTORY_INTERVAL_SECS);
+            if tick.is_multiple_of(3) && (list_visible || current_tab == ActiveTab::Network) || tick == 1 && list_visible || history_due {
+                if list_visible {
+                    last_gpu_by_pid = gpu_proc_collector.collect();
                 }
+                let list = procs.get_or_insert_with(|| process_sampler.sample(&mut sys, &last_gpu_by_pid));
+                if list_visible {
+                    process::store_processes(&mut store.write(), list.clone());
+                }
+                if current_tab == ActiveTab::Network {
+                    let pid_names = list.iter().map(|p| (p.pid, p.name.clone())).collect();
+                    let port_list = ports::collect_ports(&pid_names);
+                    store.write().ports = port_list;
+                }
+            }
+            if tick.is_multiple_of(3) {
                 let lhm_disks = lhm_client.get_snapshot().disks;
                 let disk_infos = disk::sample_disks(&mut disks, &mut disk_collector, &lhm_disks);
                 disk::store_disks(&mut store.write(), disk_infos, elapsed_time);
             }
 
-            // Tier 4: Append local history snapshot every 10s (with top 5 CPU processes)
-            if tick.is_multiple_of(10) || (tick == 1 && current_tab == ActiveTab::Dashboard) {
-                if !processes_fresh {
-                    sys.refresh_processes(ProcessesToUpdate::All, true);
-                }
-                if current_tab == ActiveTab::Dashboard && !process_list_fresh {
-                    last_gpu_by_pid = gpu_proc_collector.collect();
-                    let procs = process::collect_processes(&sys, &last_gpu_by_pid);
-                    process::store_processes(&mut store.write(), procs);
-                }
-                if tick.is_multiple_of(10) {
-                    // sysinfo reports 100% per logical CPU; scale to total capacity like the process list
-                    let cpu_count = sys.cpus().len().max(1) as f32;
-                    let mut top: Vec<TopProcessSnap> = sys
-                        .processes()
-                        .iter()
-                        .map(|(pid, p)| TopProcessSnap {
-                            pid: pid.as_u32(),
-                            name: p.name().to_string_lossy().to_string(),
-                            cpu_pct: p.cpu_usage() / cpu_count,
-                            memory_bytes: p.memory(),
-                        })
-                        .collect();
-                    top.sort_by(|a, b| {
-                        b.cpu_pct
-                            .partial_cmp(&a.cpu_pct)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    top.truncate(5);
-
-                    let record = {
-                        let r = store.read();
-                        HistoryRecord {
-                            ts: Utc::now().timestamp(),
-                            cpu_pct: r.cpu_total.last().map(|d| d.value).unwrap_or(0.0),
-                            ram_pct: r.ram_percent.last().map(|d| d.value).unwrap_or(0.0),
-                            disk_active_pct: r.disk_percent.last().map(|d| d.value).unwrap_or(0.0),
-                            net_rx_bps: r.net_rx.last().map(|d| d.value).unwrap_or(0.0),
-                            net_tx_bps: r.net_tx.last().map(|d| d.value).unwrap_or(0.0),
-                            top_processes: top,
-                        }
-                    };
-                    history::append_record(&record);
+            // Tier 4: Local history every 10s, memory leak check every minute
+            if let Some(list) = procs.filter(|_| history_due) {
+                let record = history::make_record(&store.read(), &list);
+                history::append_record(&record);
+                lhm_client.save_sensors();
+                if tick.is_multiple_of(60) {
+                    let leaks = leak_detector.observe(elapsed_time, &list);
+                    store.write().leaks = leaks;
                 }
             }
+
+            // Alerts and tray icon
+            if tick.is_multiple_of(5) {
+                raise_alerts(&store, &mut alert_engine);
+            }
+            tray::set_status(&store.read());
 
             if last_prune.elapsed() >= HISTORY_PRUNE_INTERVAL {
                 history::prune_old_records();
@@ -243,11 +218,57 @@ pub fn start_collector_thread(
             }
 
             // Request UI thread to repaint
-            ctx.request_repaint();
+            if tray::is_window_hidden() {
+                tray::paint_hidden_window();
+            } else {
+                ctx.request_repaint();
+            }
+            if store.read().settings.overlay {
+                ctx.request_repaint_of(crate::ui::overlay_id());
+            }
 
             // Keep a 1 second period including the time spent above
             thread::sleep(Duration::from_secs(1).saturating_sub(tick_start.elapsed()));
             tick = tick.wrapping_add(1);
         }
     })
+}
+
+/// Check the current readings against the user's limits and show what is new.
+fn raise_alerts(store: &RwLock<MetricStore>, engine: &mut AlertEngine) {
+    let new = {
+        let r = store.read();
+        let sensors = &r.lhm_sensors;
+        let input = AlertInput {
+            cpu_temp: r.cpu_temp.last().map(|d| d.value),
+            gpu_temps: r
+                .system_info
+                .gpus
+                .iter()
+                .zip(&r.gpu_temp)
+                .filter_map(|(gpu, temp)| Some((gpu.name.clone(), temp.last()?.value)))
+                .collect(),
+            disk_temps: sensors.disks.iter().filter(|d| d.temp > 0.0).map(|d| (d.name.clone(), d.temp, d.warn_temp)).collect(),
+            ram_pct: r.ram_percent.last().map(|d| d.value),
+            volumes: r
+                .disks
+                .iter()
+                .filter(|d| !d.is_removable && d.total_bytes > 0)
+                .map(|d| (d.mount_point.clone(), d.available_bytes, d.total_bytes))
+                .collect(),
+            leaks: &r.leaks,
+        };
+        engine.evaluate(Instant::now(), &r.settings.alerts, &input, r.language)
+    };
+    if new.is_empty() {
+        return;
+    }
+    for alert in &new {
+        tray::notify(&alert.title, &alert.message);
+    }
+    let mut w = store.write();
+    for alert in new {
+        w.alerts.push_front(alert);
+    }
+    w.alerts.truncate(MAX_ALERTS);
 }

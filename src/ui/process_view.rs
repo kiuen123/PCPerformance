@@ -7,7 +7,7 @@ use crate::buffer::store::{AppLanguage, MetricStore, ProcessSortColumn};
 use crate::collector::system_tools;
 use crate::ui::theme;
 use crate::ui::translation::tr;
-use crate::utils::{format_bytes, ProcessAction, ProcessInfo, ProcessPriority, ProcessTarget};
+use crate::utils::{format_bytes, format_throughput, NetworkUnit, ProcessAction, ProcessInfo, ProcessPriority, ProcessTarget};
 
 /// Indices of the processes matching `query`, in the chosen sort order.
 fn sorted_indices(procs: &[ProcessInfo], query: &str, col: ProcessSortColumn, asc: bool) -> Vec<usize> {
@@ -25,6 +25,13 @@ fn sorted_indices(procs: &[ProcessInfo], query: &str, col: ProcessSortColumn, as
             procs[a].cpu_usage.total_cmp(&procs[b].cpu_usage).then(procs[a].pid.cmp(&procs[b].pid))
         }),
         ProcessSortColumn::Memory => order.sort_by_key(|&i| (procs[i].memory_bytes, procs[i].pid)),
+        ProcessSortColumn::Io => order.sort_by(|&a, &b| {
+            procs[a].io_bytes_per_sec.total_cmp(&procs[b].io_bytes_per_sec).then(procs[a].pid.cmp(&procs[b].pid))
+        }),
+        ProcessSortColumn::Net => order.sort_by(|&a, &b| {
+            let net = |i: usize| procs[i].net_bytes_per_sec.unwrap_or(-1.0);
+            net(a).total_cmp(&net(b)).then(procs[a].pid.cmp(&procs[b].pid))
+        }),
     }
     if !asc {
         order.reverse();
@@ -63,13 +70,14 @@ fn build_tree_order(procs: &[ProcessInfo], order: &[usize]) -> Vec<(usize, usize
 
 /// Render the Process list tab with search, tree view, virtual scrolling, and actions.
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
-    let (processes, sort_col, sort_asc, lang, mut search, mut tree_view, action_error) = {
+    let (processes, sort_col, sort_asc, lang, net_unit, mut search, mut tree_view, action_error) = {
         let r_store = store.read();
         (
             Arc::clone(&r_store.processes),
             r_store.process_sort_column,
             r_store.process_sort_ascending,
             r_store.language,
+            r_store.network_unit,
             r_store.process_search.clone(),
             r_store.process_tree_view,
             r_store.process_action_error.clone(),
@@ -120,14 +128,17 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
 
                 let scroll_bar_w = ui.spacing().scroll.bar_width;
                 let total_width = ui.available_width() - scroll_bar_w - 4.0;
-                let spacing = ui.spacing().item_spacing.x;
+                let col_gap = 6.0;
                 let row_padding = 8.0;
-                let total_content_width = total_width - 2.0 * row_padding;
+                let total_content_width = (total_width - 2.0 * row_padding).max(200.0);
 
-                let pid_w = 70.0;
-                let cpu_w = 75.0;
-                let mem_w = 90.0;
-                let name_w = (total_content_width - pid_w - cpu_w - mem_w - 3.0 * spacing).max(100.0);
+                let pid_w = 52.0;
+                let cpu_w = 56.0;
+                let mem_w = 72.0;
+                let io_w = 74.0;
+                let net_w = 74.0;
+                let fixed_w = pid_w + cpu_w + mem_w + io_w + net_w + 5.0 * col_gap;
+                let name_w = (total_content_width - fixed_w).max(40.0);
 
                 // Table Header
                 Frame::NONE
@@ -136,11 +147,16 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            let mem_label = if is_en { "Memory" } else { "Bộ nhớ" };
+                            let net_label = if is_en { "Net" } else { "Mạng" };
                             let col_specs = [
                                 (ProcessSortColumn::Pid, pid_w, tr(lang, "pid")),
                                 (ProcessSortColumn::Name, name_w, tr(lang, "process_name")),
                                 (ProcessSortColumn::Cpu, cpu_w, tr(lang, "cpu_pct")),
-                                (ProcessSortColumn::Memory, mem_w, tr(lang, "memory")),
+                                (ProcessSortColumn::Memory, mem_w, mem_label),
+                                (ProcessSortColumn::Io, io_w, "I/O"),
+                                (ProcessSortColumn::Net, net_w, net_label),
                             ];
 
                             for (col, col_width, label) in col_specs {
@@ -161,6 +177,19 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                         w_store.process_sort_ascending = false;
                                     }
                                 }
+                                let response = match col {
+                                    ProcessSortColumn::Io => response.on_hover_text(if is_en {
+                                        "Includes files, devices, and pipes combined (read + write)."
+                                    } else {
+                                        "Số này gồm cả tệp, thiết bị và pipe (đọc + ghi)."
+                                    }),
+                                    ProcessSortColumn::Net => response.on_hover_text(if is_en {
+                                        "Requires Administrator privileges to measure per-process network usage."
+                                    } else {
+                                        "Cần quyền Administrator để đo lưu lượng mạng theo tiến trình."
+                                    }),
+                                    _ => response,
+                                };
                                 if response.hovered() {
                                     ui.painter().rect_filled(rect, CornerRadius::same(4), theme::hover_color(&ctx));
                                 }
@@ -180,11 +209,11 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                     ProcessSortColumn::Pid | ProcessSortColumn::Name => {
                                         egui::pos2(rect.left() + 4.0, rect.center().y - galley.size().y / 2.0)
                                     }
-                                    ProcessSortColumn::Cpu | ProcessSortColumn::Memory => {
+                                    ProcessSortColumn::Cpu | ProcessSortColumn::Memory | ProcessSortColumn::Io | ProcessSortColumn::Net => {
                                         egui::pos2(rect.right() - galley.size().x - 4.0, rect.center().y - galley.size().y / 2.0)
                                     }
                                 };
-                                ui.painter().galley(text_pos, galley, text_color);
+                                ui.painter().with_clip_rect(rect).galley(text_pos, galley, text_color);
                             }
                         });
                     });
@@ -228,11 +257,11 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                 // 1. PID
                                 let pid_rect = egui::Rect::from_min_size(rect.left_top(), egui::vec2(pid_w, 20.0));
                                 let pid_galley = ui.painter().layout_no_wrap(p.pid.to_string(), egui::FontId::proportional(theme::TYPE_BODY), theme::text_secondary(&ctx));
-                                ui.painter().galley(egui::pos2(pid_rect.left() + 4.0, pid_rect.center().y - pid_galley.size().y / 2.0), pid_galley, theme::text_secondary(&ctx));
+                                ui.painter().with_clip_rect(pid_rect).galley(egui::pos2(pid_rect.left() + 4.0, pid_rect.center().y - pid_galley.size().y / 2.0), pid_galley, theme::text_secondary(&ctx));
 
                                 // 2. Name (indented in tree view)
                                 let indent = depth.min(6) as f32 * 14.0;
-                                let name_rect = egui::Rect::from_min_size(pid_rect.right_top() + egui::vec2(spacing, 0.0), egui::vec2(name_w, 20.0));
+                                let name_rect = egui::Rect::from_min_size(pid_rect.right_top() + egui::vec2(col_gap, 0.0), egui::vec2(name_w, 20.0));
                                 let display_name = if depth > 0 {
                                     format!("└ {}", p.name)
                                 } else {
@@ -246,7 +275,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                 );
 
                                 // 3. CPU
-                                let cpu_rect = egui::Rect::from_min_size(name_rect.right_top() + egui::vec2(spacing, 0.0), egui::vec2(cpu_w, 20.0));
+                                let cpu_rect = egui::Rect::from_min_size(name_rect.right_top() + egui::vec2(col_gap, 0.0), egui::vec2(cpu_w, 20.0));
                                 let cpu_color = if p.cpu_usage >= 50.0 {
                                     theme::COLOR_ACCENT
                                 } else if p.cpu_usage >= 15.0 {
@@ -255,12 +284,30 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                     theme::text_primary(&ctx)
                                 };
                                 let cpu_galley = ui.painter().layout_no_wrap(format!("{:.1}%", p.cpu_usage), egui::FontId::proportional(theme::TYPE_BODY), cpu_color);
-                                ui.painter().galley(egui::pos2(cpu_rect.right() - cpu_galley.size().x - 4.0, cpu_rect.center().y - cpu_galley.size().y / 2.0), cpu_galley, cpu_color);
+                                ui.painter().with_clip_rect(cpu_rect).galley(egui::pos2(cpu_rect.right() - cpu_galley.size().x - 4.0, cpu_rect.center().y - cpu_galley.size().y / 2.0), cpu_galley, cpu_color);
 
                                 // 4. Memory
-                                let mem_rect = egui::Rect::from_min_size(cpu_rect.right_top() + egui::vec2(spacing, 0.0), egui::vec2(mem_w, 20.0));
+                                let mem_rect = egui::Rect::from_min_size(cpu_rect.right_top() + egui::vec2(col_gap, 0.0), egui::vec2(mem_w, 20.0));
                                 let mem_galley = ui.painter().layout_no_wrap(format_bytes(p.memory_bytes), egui::FontId::proportional(theme::TYPE_BODY), theme::text_primary(&ctx));
-                                ui.painter().galley(egui::pos2(mem_rect.right() - mem_galley.size().x - 4.0, mem_rect.center().y - mem_galley.size().y / 2.0), mem_galley, theme::text_primary(&ctx));
+                                ui.painter().with_clip_rect(mem_rect).galley(egui::pos2(mem_rect.right() - mem_galley.size().x - 4.0, mem_rect.center().y - mem_galley.size().y / 2.0), mem_galley, theme::text_primary(&ctx));
+
+                                // 5. I/O (files, devices and pipes combined)
+                                let io_rect = egui::Rect::from_min_size(mem_rect.right_top() + egui::vec2(col_gap, 0.0), egui::vec2(io_w, 20.0));
+                                let io_color = if p.io_bytes_per_sec > 0.0 { theme::text_primary(&ctx) } else { theme::text_secondary(&ctx) };
+                                let io_galley = ui.painter().layout_no_wrap(format_throughput(p.io_bytes_per_sec, NetworkUnit::Auto), egui::FontId::proportional(theme::TYPE_BODY), io_color);
+                                ui.painter().with_clip_rect(io_rect).galley(egui::pos2(io_rect.right() - io_galley.size().x - 4.0, io_rect.center().y - io_galley.size().y / 2.0), io_galley, io_color);
+
+                                // 6. Network (None when not measured without Admin rights)
+                                let net_rect = egui::Rect::from_min_size(io_rect.right_top() + egui::vec2(col_gap, 0.0), egui::vec2(net_w, 20.0));
+                                let (net_text, net_color) = match p.net_bytes_per_sec {
+                                    Some(v) => (
+                                        format_throughput(v, net_unit),
+                                        if v > 0.0 { theme::text_primary(&ctx) } else { theme::text_secondary(&ctx) },
+                                    ),
+                                    None => ("N/A".to_string(), theme::text_secondary(&ctx)),
+                                };
+                                let net_galley = ui.painter().layout_no_wrap(net_text, egui::FontId::proportional(theme::TYPE_BODY), net_color);
+                                ui.painter().with_clip_rect(net_rect).galley(egui::pos2(net_rect.right() - net_galley.size().x - 4.0, net_rect.center().y - net_galley.size().y / 2.0), net_galley, net_color);
 
                                 r
                             })
@@ -326,6 +373,9 @@ mod tests {
             cpu_usage,
             gpu_usage: 0.0,
             memory_bytes: 0,
+            private_bytes: 0,
+            io_bytes_per_sec: 0.0,
+            net_bytes_per_sec: None,
             start_time,
         }
     }

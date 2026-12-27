@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, AppTheme, MetricStore};
 use crate::collector::system_tools;
+use crate::settings::{AppSettings, TrayMetric};
 use crate::ui::translation::tr;
 use crate::ui::{poll_job, spawn_job, theme, widgets};
 use crate::utils::NetworkUnit;
@@ -19,9 +20,9 @@ pub struct TaskmgrState {
 }
 
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut TaskmgrState) {
-    let (current_lang, current_theme, current_unit, current_window) = {
+    let (current_lang, current_theme, current_unit, current_window, current_settings) = {
         let r = store.read();
-        (r.language, r.theme, r.network_unit, r.dashboard_window)
+        (r.language, r.theme, r.network_unit, r.dashboard_window, r.settings.clone())
     };
     let ctx = ui.ctx().clone();
     let is_en = current_lang == AppLanguage::English;
@@ -193,6 +194,17 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
                     );
                 });
 
+                let mut settings = current_settings.clone();
+                ui.add_space(12.0);
+                alerts_card(ui, &ctx, is_en, &mut settings);
+                ui.add_space(12.0);
+                tray_card(ui, &ctx, is_en, &mut settings);
+                ui.add_space(12.0);
+                overlay_card(ui, &ctx, is_en, &mut settings);
+                if settings != current_settings {
+                    store.write().settings = settings;
+                }
+
                 ui.add_space(12.0);
                 ui.label(
                     RichText::new(tr(current_lang, "mcp_hint"))
@@ -201,6 +213,118 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
                 );
             });
         });
+}
+
+fn alerts_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
+    let alerts = &mut settings.alerts;
+    widgets::card(ui, ctx, |ui| {
+        card_title(ui, ctx, if is_en { "Alerts" } else { "Cảnh báo" });
+        switch_row(
+            ui,
+            ctx,
+            is_en,
+            if is_en { "Show alerts" } else { "Hiện cảnh báo" },
+            if is_en { "Windows notification when a limit is passed" } else { "Thông báo Windows khi vượt giới hạn" },
+            &mut alerts.enabled,
+        );
+        ui.add_enabled_ui(alerts.enabled, |ui| {
+            let over = if is_en { "Alert when higher for 30 seconds" } else { "Báo khi cao hơn trong 30 giây" };
+            for (title, caption, value, range, suffix) in [
+                (if is_en { "CPU temperature" } else { "Nhiệt độ CPU" }, over, &mut alerts.cpu_temp_c, 50.0..=110.0, " °C"),
+                (if is_en { "GPU temperature" } else { "Nhiệt độ GPU" }, over, &mut alerts.gpu_temp_c, 50.0..=110.0, " °C"),
+                (
+                    if is_en { "Drive temperature" } else { "Nhiệt độ ổ đĩa" },
+                    if is_en { "For drives that report no limit of their own" } else { "Cho ổ đĩa không tự báo giới hạn" },
+                    &mut alerts.disk_temp_c,
+                    40.0..=90.0,
+                    " °C",
+                ),
+                (if is_en { "RAM usage" } else { "Mức dùng RAM" }, over, &mut alerts.ram_pct, 50.0..=99.0, " %"),
+                (
+                    if is_en { "Free drive space" } else { "Dung lượng ổ đĩa trống" },
+                    if is_en { "Alert when lower and under 20 GB" } else { "Báo khi thấp hơn và dưới 20 GB" },
+                    &mut alerts.disk_free_pct,
+                    1.0..=50.0,
+                    " %",
+                ),
+            ] {
+                ui.add_space(16.0);
+                setting_row(ui, ctx, title, caption, |ui| {
+                    ui.add(egui::DragValue::new(value).range(range).speed(0.5).max_decimals(0).suffix(suffix));
+                });
+            }
+            ui.add_space(16.0);
+            switch_row(
+                ui,
+                ctx,
+                is_en,
+                if is_en { "Memory leaks" } else { "Rò rỉ bộ nhớ" },
+                if is_en { "Report programs whose memory grows for hours" } else { "Báo chương trình có bộ nhớ tăng suốt nhiều giờ" },
+                &mut alerts.memory_leaks,
+            );
+        });
+    });
+}
+
+fn tray_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
+    widgets::card(ui, ctx, |ui| {
+        card_title(ui, ctx, if is_en { "Notification area" } else { "Khay hệ thống" });
+        switch_row(
+            ui,
+            ctx,
+            is_en,
+            if is_en { "Keep running when closed" } else { "Chạy tiếp khi đóng cửa sổ" },
+            if is_en { "Closing the window leaves the icon by the clock" } else { "Đóng cửa sổ vẫn giữ biểu tượng cạnh đồng hồ" },
+            &mut settings.close_to_tray,
+        );
+        ui.add_space(16.0);
+        setting_row(
+            ui,
+            ctx,
+            if is_en { "Number on the icon" } else { "Số trên biểu tượng" },
+            if is_en { "Value drawn on the icon by the clock" } else { "Giá trị hiện trên biểu tượng cạnh đồng hồ" },
+            |ui| {
+                let label = |metric: TrayMetric| match metric {
+                    TrayMetric::CpuUsage => if is_en { "CPU usage" } else { "Mức dùng CPU" },
+                    TrayMetric::CpuTemp => if is_en { "CPU temperature" } else { "Nhiệt độ CPU" },
+                    TrayMetric::GpuTemp => if is_en { "GPU temperature" } else { "Nhiệt độ GPU" },
+                    TrayMetric::RamUsage => if is_en { "RAM usage" } else { "Mức dùng RAM" },
+                };
+                egui::ComboBox::from_id_salt("tray_metric_combobox")
+                    .selected_text(label(settings.tray_metric))
+                    .show_ui(ui, |ui| {
+                        for metric in [TrayMetric::CpuUsage, TrayMetric::CpuTemp, TrayMetric::GpuTemp, TrayMetric::RamUsage] {
+                            ui.selectable_value(&mut settings.tray_metric, metric, label(metric));
+                        }
+                    });
+            },
+        );
+    });
+}
+
+fn overlay_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
+    widgets::card(ui, ctx, |ui| {
+        card_title(ui, ctx, if is_en { "Small window" } else { "Cửa sổ nhỏ" });
+        switch_row(
+            ui,
+            ctx,
+            is_en,
+            if is_en { "Show the small window" } else { "Hiện cửa sổ nhỏ" },
+            if is_en { "Main readings, always on top of other windows" } else { "Các chỉ số chính, luôn nằm trên cửa sổ khác" },
+            &mut settings.overlay,
+        );
+    });
+}
+
+fn card_title(ui: &mut Ui, ctx: &egui::Context, title: &str) {
+    ui.label(RichText::new(title).color(theme::text_primary(ctx)).size(theme::TYPE_TITLE).strong());
+    ui.add_space(10.0);
+}
+
+fn switch_row(ui: &mut Ui, ctx: &egui::Context, is_en: bool, title: &str, caption: &str, value: &mut bool) {
+    setting_row(ui, ctx, title, caption, |ui| {
+        ui.checkbox(value, if is_en { "On" } else { "Bật" });
+    });
 }
 
 fn setting_row(

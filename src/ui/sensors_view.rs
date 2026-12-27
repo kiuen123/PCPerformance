@@ -3,7 +3,7 @@ use eframe::egui::{self, Frame, RichText, ScrollArea, Ui};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
-use crate::collector::lhm_client::SensorSource;
+use crate::collector::lhm_client::{health, DiskHealth, SensorSource, HOURS_PER_YEAR};
 use crate::ui::translation::tr;
 use crate::ui::{theme, widgets};
 
@@ -63,26 +63,48 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 if !snap.disks.is_empty() {
                     sensor_section(ui, &ctx, tr(lang, "sensors_smart"), tr(lang, "sensors_smart_sub"), |ui| {
                         for d in &snap.disks {
+                            let (verdict, reasons) = health(d);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&d.name).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let mut parts = Vec::new();
-                                    if d.temp > 0.0 {
-                                        parts.push(format!("{:.0} °C", d.temp));
-                                    }
-                                    if let Some(life) = d.life_pct {
-                                        parts.push(format!("{}: {:.0}%", tr(lang, "sensors_life"), life));
-                                    }
-                                    if let Some(r) = d.total_read_gb {
-                                        parts.push(format!("R: {:.0} GB", r));
-                                    }
-                                    if let Some(w) = d.total_written_gb {
-                                        parts.push(format!("W: {:.0} GB", w));
-                                    }
-                                    ui.label(RichText::new(parts.join("   ")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
+                                    ui.label(RichText::new(verdict.label(is_en)).color(health_color(&ctx, verdict)).size(theme::TYPE_BODY).strong());
                                 });
                             });
+                            let mut parts = Vec::new();
+                            if d.temp > 0.0 {
+                                parts.push(format!("{:.0} °C", d.temp));
+                            }
+                            if let Some(life) = d.life_pct {
+                                parts.push(format!("{}: {:.0}%", tr(lang, "sensors_life"), life));
+                            }
+                            if let Some(hours) = d.power_on_hours {
+                                let years = hours / HOURS_PER_YEAR;
+                                parts.push(if is_en {
+                                    format!("Powered on: {hours:.0} h ({years:.1} years)")
+                                } else {
+                                    format!("Đã bật: {hours:.0} giờ ({years:.1} năm)")
+                                });
+                            }
+                            if let Some(r) = d.total_read_gb {
+                                parts.push(format!("{}: {:.0} GB", if is_en { "Read" } else { "Đã đọc" }, r));
+                            }
+                            if let Some(w) = d.total_written_gb {
+                                parts.push(format!("{}: {:.0} GB", if is_en { "Written" } else { "Đã ghi" }, w));
+                            }
+                            if !parts.is_empty() {
+                                ui.label(RichText::new(parts.join("   ")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
+                            }
+                            for reason in reasons {
+                                ui.label(RichText::new(reason.text(is_en)).color(theme::text_primary(&ctx)).size(theme::TYPE_META));
+                            }
+                            ui.add_space(8.0);
                         }
+                        let note = if is_en {
+                            "The verdict is an estimate from what each drive reports. A drive can fail without warning, so keep backups."
+                        } else {
+                            "Đánh giá chỉ là ước tính từ số liệu ổ đĩa tự báo. Ổ có thể hỏng mà không báo trước, hãy luôn sao lưu dữ liệu."
+                        };
+                        ui.label(RichText::new(note).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                     });
                     ui.add_space(12.0);
                 }
@@ -168,6 +190,16 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 }
             });
         });
+}
+
+fn health_color(ctx: &egui::Context, verdict: DiskHealth) -> egui::Color32 {
+    // Same green / amber / red as the load colours.
+    match verdict {
+        DiskHealth::Unknown => theme::text_secondary(ctx),
+        DiskHealth::Good => theme::color_for_percent(0.0),
+        DiskHealth::Attention => theme::color_for_percent(50.0),
+        DiskHealth::ReplaceSoon => theme::color_for_percent(100.0),
+    }
 }
 
 fn sensor_section(

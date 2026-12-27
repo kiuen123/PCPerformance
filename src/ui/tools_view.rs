@@ -358,6 +358,7 @@ fn render_startup(
         state.start_startup_job(ctx, String::new);
     }
     let busy = state.startup_job.is_some();
+    let is_en = lang == AppLanguage::English;
 
     ui.horizontal(|ui| {
         if ui.add_enabled(!busy, egui::Button::new(tr(lang, "refresh"))).clicked() {
@@ -372,11 +373,27 @@ fn render_startup(
     });
     ui.add_space(8.0);
     if !busy && state.startup_entries.is_empty() {
-        ui.label(if lang == AppLanguage::English { "No startup entries found." } else { "Không tìm thấy mục khởi động nào." });
+        ui.label(if is_en { "No startup entries found." } else { "Không tìm thấy mục khởi động nào." });
     }
 
+    let mut toggle_action: Option<(String, String, bool)> = None;
     ScrollArea::vertical().show(ui, |ui| {
         for entry in &state.startup_entries {
+            let (title_text, title_color, cmd_color) = if entry.enabled {
+                (
+                    format!("{} [{}]", entry.name, entry.hive),
+                    theme::text_primary(ctx),
+                    theme::text_secondary(ctx),
+                )
+            } else {
+                let dim = theme::text_secondary(ctx).gamma_multiply(0.65);
+                (
+                    format!("{} [{}] ({})", entry.name, entry.hive, if is_en { "Disabled" } else { "Đã tắt" }),
+                    dim,
+                    dim,
+                )
+            };
+
             Frame::NONE
                 .fill(theme::surface(ctx))
                 .corner_radius(CornerRadius::same(8))
@@ -384,20 +401,18 @@ fn render_startup(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!("{} [{}]", entry.name, entry.hive))
-                                    .color(theme::text_primary(ctx))
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new(&entry.command)
-                                    .color(theme::text_secondary(ctx))
-                                    .size(11.5),
-                            );
+                            ui.label(RichText::new(title_text).color(title_color).strong());
+                            ui.label(RichText::new(&entry.command).color(cmd_color).size(11.5));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!busy, egui::Button::new(tr(lang, "delete"))).clicked() {
                                 state.confirm = Some(Confirm::DeleteStartup(entry.clone()));
+                            }
+                            ui.add_space(8.0);
+                            let mut enabled = entry.enabled;
+                            let toggle_label = if is_en { "Enabled" } else { "Bật" };
+                            if ui.add_enabled(!busy, egui::Checkbox::new(&mut enabled, toggle_label)).changed() {
+                                toggle_action = Some((entry.hive.clone(), entry.name.clone(), enabled));
                             }
                         });
                     });
@@ -405,6 +420,34 @@ fn render_startup(
             ui.add_space(4.0);
         }
     });
+
+    if let Some((hive, name, enabled)) = toggle_action {
+        state.start_startup_job(ctx, move || {
+            match system_tools::set_startup_enabled(&hive, &name, enabled) {
+                Ok(()) => format!(
+                    "{}: {}",
+                    match (is_en, enabled) {
+                        (true, true) => "Enabled",
+                        (true, false) => "Disabled",
+                        (false, true) => "Đã bật",
+                        (false, false) => "Đã tắt",
+                    },
+                    name
+                ),
+                Err(e) => format!(
+                    "{} {}: {}",
+                    match (is_en, enabled) {
+                        (true, true) => "Could not enable",
+                        (true, false) => "Could not disable",
+                        (false, true) => "Không thể bật",
+                        (false, false) => "Không thể tắt",
+                    },
+                    name,
+                    e
+                ),
+            }
+        });
+    }
 }
 
 fn render_services(

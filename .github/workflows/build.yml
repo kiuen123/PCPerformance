@@ -1,0 +1,59 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      # Self-contained: users need no .NET installation
+      - run: dotnet publish lhm_helper -c Release -r win-x64 --self-contained -p:DebugType=none -o package/PCPerformance/lhm_helper/bin_out
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "package/PCPerformance"
+          Copy-Item target/release/pc-performance.exe, README.md, THIRD_PARTY_NOTICES.md $out
+          # The crates compiled into the exe, with their licenses
+          (cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json).packages |
+            Where-Object source | Sort-Object name |
+            ForEach-Object { "$($_.name) $($_.version) - $($_.license) - $($_.repository)" } |
+            Set-Content "$out/RUST_CRATES.txt"
+          Compress-Archive $out PCPerformance-win-x64.zip
+          (Get-FileHash PCPerformance-win-x64.zip).Hash.ToLower() + "  PCPerformance-win-x64.zip" | Set-Content PCPerformance-win-x64.zip.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PCPerformance-win-x64
+          path: PCPerformance-win-x64.zip*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name PCPerformance-win-x64
+          gh release create "$TAG" PCPerformance-win-x64.zip PCPerformance-win-x64.zip.sha256 --verify-tag --generate-notes

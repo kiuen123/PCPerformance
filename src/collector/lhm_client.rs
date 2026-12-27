@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::buffer::history;
 use crate::collector::system_tools;
 
 const LHM_WEB_ADDR: &str = "127.0.0.1:8085";
@@ -18,7 +19,7 @@ const MAX_READING_AGE: Duration = Duration::from_secs(5);
 const HELPER_RESTART_DELAY: Duration = Duration::from_secs(10);
 const HELPER_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub enum SensorSource {
     #[default]
     None,
@@ -30,14 +31,14 @@ pub enum SensorSource {
     Helper,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct FanSensor {
     pub name: String,
     pub hardware: String,
     pub rpm: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct VoltageSensor {
     pub name: String,
     #[allow(dead_code)]
@@ -45,7 +46,7 @@ pub struct VoltageSensor {
     pub volts: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct GpuSensor {
     pub name: String,
     pub load: Option<f64>,
@@ -53,20 +54,131 @@ pub struct GpuSensor {
     pub power: f64,
     pub clock: f64,
     pub fan_pct: Option<f64>,
-    #[allow(dead_code)]
     pub fan_rpm: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DiskSensor {
     pub name: String,
     pub temp: f64,
     pub life_pct: Option<f64>,
     pub total_read_gb: Option<f64>,
     pub total_written_gb: Option<f64>,
+    pub power_on_hours: Option<f64>,
+    /// Remaining spare blocks (NVMe).
+    pub available_spare_pct: Option<f64>,
+    /// Temperature from which the drive itself warns.
+    pub warn_temp: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Remaining life / spare blocks (percent) at or below which a drive is judged worn.
+const LIFE_REPLACE_PCT: f64 = 10.0;
+const LIFE_ATTENTION_PCT: f64 = 30.0;
+const SPARE_REPLACE_PCT: f64 = 10.0;
+const SPARE_ATTENTION_PCT: f64 = 50.0;
+/// Degrees below the drive's own warning limit from which it counts as hot.
+const WARN_TEMP_MARGIN_C: f64 = 5.0;
+pub const HOURS_PER_YEAR: f64 = 8766.0;
+/// Five years of continuous use. Says nothing about a fault, so it never means "replace".
+const LONG_USE_HOURS: f64 = 5.0 * HOURS_PER_YEAR;
+
+/// Ordered by severity, so the worst finding wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiskHealth {
+    Unknown,
+    Good,
+    Attention,
+    ReplaceSoon,
+}
+
+impl DiskHealth {
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Unknown, true) => "Unknown",
+            (Self::Unknown, false) => "Không rõ",
+            (Self::Good, true) => "Good",
+            (Self::Good, false) => "Tốt",
+            (Self::Attention, true) => "Attention",
+            (Self::Attention, false) => "Cần chú ý",
+            (Self::ReplaceSoon, true) => "Replace soon",
+            (Self::ReplaceSoon, false) => "Nên thay sớm",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HealthReason {
+    LowLife(f64),
+    LowSpare(f64),
+    Hot { temp: f64, limit: f64 },
+    LongUse { hours: f64 },
+    /// Neither life left nor spare blocks are reported, as with hard disks.
+    NoWearData,
+}
+
+impl HealthReason {
+    pub fn text(self, english: bool) -> String {
+        match (self, english) {
+            (Self::LowLife(p), true) => format!("Only {p:.0}% of its rated life is left."),
+            (Self::LowLife(p), false) => format!("Chỉ còn {p:.0}% tuổi thọ theo thiết kế."),
+            (Self::LowSpare(p), true) => format!("Only {p:.0}% of its spare blocks are left."),
+            (Self::LowSpare(p), false) => format!("Chỉ còn {p:.0}% khối dự phòng."),
+            (Self::Hot { temp, limit }, true) => {
+                format!("Running at {temp:.0} °C, close to or above its own warning limit of {limit:.0} °C.")
+            }
+            (Self::Hot { temp, limit }, false) => {
+                format!("Đang ở {temp:.0} °C, gần hoặc vượt ngưỡng cảnh báo {limit:.0} °C của chính ổ đĩa.")
+            }
+            (Self::LongUse { hours }, true) => {
+                format!("Powered on for {:.1} years in total. That is long use, not a sign of a fault.", hours / HOURS_PER_YEAR)
+            }
+            (Self::LongUse { hours }, false) => {
+                format!("Tổng thời gian bật là {:.1} năm. Đây là dùng lâu, không phải dấu hiệu hỏng.", hours / HOURS_PER_YEAR)
+            }
+            (Self::NoWearData, true) => "Reports no life or spare block data, so wear cannot be judged.".into(),
+            (Self::NoWearData, false) => "Không báo tuổi thọ hay khối dự phòng nên không đánh giá được độ hao mòn.".into(),
+        }
+    }
+}
+
+/// Estimate a drive's condition from what it reports. "Good" needs at least one wear value.
+pub fn health(disk: &DiskSensor) -> (DiskHealth, Vec<HealthReason>) {
+    let mut verdict = DiskHealth::Unknown;
+    let mut reasons = Vec::new();
+
+    let wear = [
+        disk.life_pct.map(|p| (p, LIFE_REPLACE_PCT, LIFE_ATTENTION_PCT, HealthReason::LowLife(p))),
+        disk.available_spare_pct.map(|p| (p, SPARE_REPLACE_PCT, SPARE_ATTENTION_PCT, HealthReason::LowSpare(p))),
+    ];
+    for (pct, replace_at, attention_at, reason) in wear.into_iter().flatten() {
+        let level = if pct <= replace_at {
+            DiskHealth::ReplaceSoon
+        } else if pct <= attention_at {
+            DiskHealth::Attention
+        } else {
+            DiskHealth::Good
+        };
+        if level > DiskHealth::Good {
+            reasons.push(reason);
+        }
+        verdict = verdict.max(level);
+    }
+    if verdict == DiskHealth::Unknown {
+        reasons.push(HealthReason::NoWearData);
+    }
+
+    if let Some(limit) = disk.warn_temp.filter(|limit| disk.temp > 0.0 && disk.temp >= limit - WARN_TEMP_MARGIN_C) {
+        reasons.push(HealthReason::Hot { temp: disk.temp, limit });
+        verdict = verdict.max(DiskHealth::Attention);
+    }
+    if let Some(hours) = disk.power_on_hours.filter(|h| *h >= LONG_USE_HOURS) {
+        reasons.push(HealthReason::LongUse { hours });
+        verdict = verdict.max(DiskHealth::Attention);
+    }
+    (verdict, reasons)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BatterySensor {
     pub name: String,
     pub charge_pct: Option<f64>,
@@ -74,7 +186,7 @@ pub struct BatterySensor {
     pub voltage_v: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct LhmSnapshot {
     pub source: SensorSource,
     pub memory_temp: Option<f64>,
@@ -105,13 +217,13 @@ struct LhmTelemetry {
 }
 
 /// Headline CPU/GPU values. None when the source does not report them.
-#[derive(Clone, Copy, Default)]
-struct Readings {
-    cpu_temp: Option<f64>,
-    gpu_temp: Option<f64>,
-    cpu_load: Option<f64>,
-    cpu_power: Option<f64>,
-    cpu_clock: Option<f64>,
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub struct Readings {
+    pub cpu_temp: Option<f64>,
+    pub gpu_temp: Option<f64>,
+    pub cpu_load: Option<f64>,
+    pub cpu_power: Option<f64>,
+    pub cpu_clock: Option<f64>,
 }
 
 #[derive(Default)]
@@ -134,6 +246,27 @@ fn positive(v: f64) -> Option<f64> {
 /// Drives and memory modules also list their limits (e.g. "Critical Temperature") as temperatures.
 fn is_temp_limit(name_lower: &str) -> bool {
     ["warning", "critical", "limit", "threshold", "distance"].iter().any(|w| name_lower.contains(w))
+}
+
+fn is_main_drive_temp(name_lower: &str) -> bool {
+    name_lower == "temperature" || name_lower == "composite temperature"
+}
+
+/// The latest readings, written by the app for its separate `--mcp` process.
+#[derive(Deserialize, Serialize)]
+pub struct SavedSensors {
+    /// Unix timestamp (seconds).
+    pub ts: i64,
+    pub readings: Readings,
+    pub snapshot: LhmSnapshot,
+}
+
+fn saved_sensors_path() -> PathBuf {
+    history::history_file_path().with_file_name("sensors.json")
+}
+
+pub fn read_saved_sensors() -> Option<SavedSensors> {
+    serde_json::from_slice(&std::fs::read(saved_sensors_path()).ok()?).ok()
 }
 
 #[derive(Default)]
@@ -348,12 +481,13 @@ fn collect_storage_node(node: &Value, name: &str, acc: &mut WebAcc) {
         name: name.to_string(),
         ..Default::default()
     };
-    fn walk_disk(n: &Value, category: &str, disk: &mut DiskSensor) {
+    // The drive's limits refer to its main temperature. Extra sensors may run much hotter.
+    fn walk_disk(n: &Value, category: &str, disk: &mut DiskSensor, main_temp: &mut Option<f64>) {
         let text = n.get("Text").and_then(|v| v.as_str()).unwrap_or("");
         let lower = text.to_lowercase();
         let next_cat = if n.get("Children").and_then(|c| c.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
             match lower.as_str() {
-                "temperatures" | "levels" | "data" => lower.as_str(),
+                "temperatures" | "levels" | "factors" | "data" => lower.as_str(),
                 _ => category,
             }
         } else {
@@ -364,10 +498,19 @@ fn collect_storage_node(node: &Value, name: &str, acc: &mut WebAcc) {
                 match next_cat {
                     "temperatures" if val > 0.0 && !is_temp_limit(&lower) => {
                         if val > disk.temp { disk.temp = val; }
+                        if is_main_drive_temp(&lower) { *main_temp = Some(val); }
                     }
+                    "temperatures" if val > 0.0 && lower.contains("warning") => disk.warn_temp = Some(val),
                     "levels" if lower.contains("life") || lower.contains("health") => {
                         disk.life_pct = Some(val);
                     }
+                    // What older versions report instead of the life left
+                    "levels" if lower == "percentage used" && disk.life_pct.is_none() => {
+                        disk.life_pct = Some((100.0 - val).max(0.0));
+                    }
+                    // Exact name: "Available Spare Threshold" is a limit.
+                    "levels" if lower == "available spare" => disk.available_spare_pct = Some(val),
+                    "factors" if lower == "power on hours" => disk.power_on_hours = positive(val),
                     "data" => {
                         if lower.contains("written") {
                             disk.total_written_gb = Some(val);
@@ -381,11 +524,13 @@ fn collect_storage_node(node: &Value, name: &str, acc: &mut WebAcc) {
         }
         if let Some(children) = n.get("Children").and_then(|c| c.as_array()) {
             for ch in children {
-                walk_disk(ch, next_cat, disk);
+                walk_disk(ch, next_cat, disk, main_temp);
             }
         }
     }
-    walk_disk(node, "", &mut disk);
+    let mut main_temp = None;
+    walk_disk(node, "", &mut disk, &mut main_temp);
+    disk.temp = main_temp.unwrap_or(disk.temp);
     acc.disks.push(disk);
 }
 
@@ -520,6 +665,15 @@ fn fetch_lhm_web_json() -> Option<String> {
     }
     let body = if head.contains("transfer-encoding: chunked") { decode_chunked(body) } else { body.to_vec() };
     Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Read a running LibreHardwareMonitor web server once, without a client or the helper.
+pub fn read_web_once() -> Option<(Readings, LhmSnapshot)> {
+    let shared = SharedState::default();
+    shared.parse_and_store_lhm_web(&fetch_lhm_web_json()?).then(|| {
+        let state = shared.state.into_inner();
+        (state.readings, state.snapshot)
+    })
 }
 
 /// Join an HTTP chunked body. Works on bytes: a chunk may end in the middle of a character.
@@ -713,6 +867,21 @@ impl LhmClient {
         self.shared.live_readings().cpu_clock
     }
 
+    /// Save the current readings for the `--mcp` process. Does nothing without live data.
+    pub fn save_sensors(&self) {
+        let saved = {
+            let state = self.shared.state.read();
+            if !state.is_live() {
+                return;
+            }
+            SavedSensors { ts: chrono::Utc::now().timestamp(), readings: state.readings, snapshot: state.snapshot.clone() }
+        };
+        let path = saved_sensors_path();
+        let tmp = path.with_extension("tmp");
+        // Written elsewhere first, so a reader never sees half a file.
+        let _ = serde_json::to_vec(&saved).map_err(std::io::Error::from).and_then(|json| std::fs::write(&tmp, json)).and_then(|()| std::fs::rename(&tmp, &path));
+    }
+
     /// Latest sensor lists; only the source is set while there is no current data.
     pub fn get_snapshot(&self) -> LhmSnapshot {
         let state = self.shared.state.read();
@@ -742,8 +911,17 @@ mod tests {
             { "Text": "SK hynix PC801", "ImageURL": "images_icon/hdd.png", "Children": [
                 { "Text": "Temperatures", "ImageURL": "images_icon/temperature.png", "Children": [
                     sensor("Composite Temperature", "38,0 °C", "Temperature"),
+                    sensor("Temperature #2", "71,0 °C", "Temperature"),
                     sensor("Warning Temperature", "84,0 °C", "Temperature"),
-                    sensor("Critical Temperature", "85,0 °C", "Temperature")] }] },
+                    sensor("Critical Temperature", "85,0 °C", "Temperature")] },
+                { "Text": "Levels", "ImageURL": "images_icon/level.png", "Children": [
+                    sensor("Life", "94,0 %", "Level"),
+                    sensor("Available Spare", "100,0 %", "Level"),
+                    sensor("Available Spare Threshold", "5,0 %", "Level"),
+                    sensor("Percentage Used", "6,0 %", "Level")] },
+                { "Text": "Factors", "ImageURL": "images_icon/factor.png", "Children": [
+                    sensor("Power On Count", "361,000", "Factor"),
+                    sensor("Power On Hours", "12377,000", "Factor")] }] },
         ] }] })
         .to_string()
     }
@@ -756,6 +934,69 @@ mod tests {
         assert!(shared.parse_and_store_lhm_web(&sample_tree()));
         assert_eq!(shared.state.read().snapshot.disks[0].temp, 38.0);
         assert_eq!(shared.live_readings().cpu_temp, Some(36.0));
+    }
+
+    #[test]
+    fn drive_wear_values_are_read_from_both_sources() {
+        let shared = SharedState::default();
+        assert!(shared.parse_and_store_lhm_web(&sample_tree()));
+        let values = |shared: &SharedState| {
+            let d = shared.state.read().snapshot.disks[0].clone();
+            (d.life_pct, d.available_spare_pct, d.warn_temp, d.power_on_hours)
+        };
+        let expected = (Some(94.0), Some(100.0), Some(84.0), Some(12377.0));
+        assert_eq!(values(&shared), expected);
+
+        shared.parse_and_store_helper(
+            r#"{"disks":[{"name":"d","temp":30.0,"life_pct":94,"available_spare_pct":100,"warn_temp":84,"power_on_hours":12377}]}"#,
+        );
+        assert_eq!(values(&shared), expected);
+        // An older helper does not send the new fields.
+        shared.parse_and_store_helper(r#"{"disks":[{"name":"d","temp":30.0}]}"#);
+        assert_eq!(values(&shared), (None, None, None, None));
+    }
+
+    #[test]
+    fn health_follows_wear_and_heat() {
+        let ssd = |life, spare| DiskSensor {
+            temp: 40.0,
+            life_pct: Some(life),
+            available_spare_pct: Some(spare),
+            warn_temp: Some(84.0),
+            ..Default::default()
+        };
+        assert_eq!(health(&ssd(94.0, 100.0)), (DiskHealth::Good, vec![]));
+        assert_eq!(health(&ssd(30.0, 100.0)), (DiskHealth::Attention, vec![HealthReason::LowLife(30.0)]));
+        assert_eq!(health(&ssd(10.0, 100.0)).0, DiskHealth::ReplaceSoon);
+        assert_eq!(health(&ssd(94.0, 40.0)).0, DiskHealth::Attention);
+        assert_eq!(health(&ssd(94.0, 5.0)), (DiskHealth::ReplaceSoon, vec![HealthReason::LowSpare(5.0)]));
+
+        let hot = DiskSensor { temp: 85.0, ..ssd(94.0, 100.0) };
+        assert_eq!(health(&hot), (DiskHealth::Attention, vec![HealthReason::Hot { temp: 85.0, limit: 84.0 }]));
+    }
+
+    #[test]
+    fn hours_alone_never_mean_replace_and_no_data_is_not_good() {
+        let hdd = |hours| DiskSensor { temp: 30.0, power_on_hours: Some(hours), ..Default::default() };
+        assert_eq!(health(&hdd(20_000.0)), (DiskHealth::Unknown, vec![HealthReason::NoWearData]));
+        let (verdict, reasons) = health(&hdd(200_000.0));
+        assert_eq!(verdict, DiskHealth::Attention);
+        assert!(reasons.contains(&HealthReason::LongUse { hours: 200_000.0 }));
+        assert_eq!(health(&DiskSensor::default()).0, DiskHealth::Unknown);
+    }
+
+    #[test]
+    fn percentage_used_is_the_fallback_for_life() {
+        let life = |levels: Value| {
+            let node = json!({ "Text": "Drive", "Children": [{ "Text": "Levels", "Children": levels }] });
+            let mut acc = WebAcc::default();
+            collect_storage_node(&node, "Drive", &mut acc);
+            acc.disks[0].life_pct
+        };
+        let used = sensor("Percentage Used", "96,0 %", "Level");
+        assert_eq!(life(json!([used])), Some(4.0));
+        assert_eq!(life(json!([used, sensor("Life", "93,0 %", "Level")])), Some(93.0));
+        assert_eq!(life(json!([sensor("Life", "93,0 %", "Level"), used])), Some(93.0));
     }
 
     #[test]

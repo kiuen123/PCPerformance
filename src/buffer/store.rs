@@ -13,6 +13,8 @@ use crate::utils::{
 /// Default ring buffer capacity: 300 data points = 5 minutes at 1 sample/second.
 pub const BUFFER_CAPACITY: usize = 300;
 
+pub const MAX_ALERTS: usize = 50;
+
 /// The central metric store shared between collector and UI threads.
 pub struct MetricStore {
     // ─── CPU ───
@@ -93,6 +95,10 @@ pub struct MetricStore {
     pub top_ram: Vec<ProcessInfo>,
     /// Outcome of the last user-triggered process action that failed (empty when none).
     pub process_action_error: String,
+    /// Processes whose memory keeps growing, largest growth first.
+    pub leaks: Vec<crate::leak::LeakSuspect>,
+    /// Alerts raised since the app started, newest first, at most `MAX_ALERTS`.
+    pub alerts: std::collections::VecDeque<crate::alerts::Alert>,
     /// Column to sort processes by.
     pub process_sort_column: ProcessSortColumn,
     /// Sort direction (ascending = true).
@@ -125,6 +131,8 @@ pub struct MetricStore {
     pub sidebar_collapsed: bool,
     /// Dashboard chart window in seconds (30, 60, 120, 300)
     pub dashboard_window: usize,
+    /// Alerts, tray and overlay settings
+    pub settings: crate::settings::AppSettings,
 }
 
 /// Which tab is currently active in the UI.
@@ -164,6 +172,8 @@ pub enum ProcessSortColumn {
     #[default]
     Cpu,
     Memory,
+    Io,
+    Net,
 }
 
 impl MetricStore {
@@ -210,6 +220,8 @@ impl MetricStore {
             top_gpu: Vec::new(),
             top_ram: Vec::new(),
             process_action_error: String::new(),
+            leaks: Vec::new(),
+            alerts: Default::default(),
             process_sort_column: ProcessSortColumn::default(),
             process_sort_ascending: false,
             process_search: String::new(),
@@ -225,6 +237,7 @@ impl MetricStore {
             network_unit: NetworkUnit::Auto,
             sidebar_collapsed: false,
             dashboard_window: 60,
+            settings: Default::default(),
         }
     }
 

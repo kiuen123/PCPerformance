@@ -1,6 +1,6 @@
 [package]
 name = "pc-performance"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A native PC performance monitor built with Rust and egui"
 authors = ["PCPerformance"]
@@ -13,6 +13,7 @@ nvml-wrapper = "0.10"
 # GUI
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "persistence"] }
 egui_plot = "0.31"
+raw-window-handle = "0.6"
 
 # Concurrency
 parking_lot = "0.12"
@@ -33,6 +34,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
     "Win32_Globalization",
     "Win32_System_SystemInformation",
     "Win32_Security",

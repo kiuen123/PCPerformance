@@ -71,6 +71,12 @@ pub struct ProcessInfo {
     pub cpu_usage: f32,
     pub gpu_usage: f32,
     pub memory_bytes: u64,
+    /// Memory only this process uses, including what is paged out.
+    pub private_bytes: u64,
+    /// Reads plus writes. Windows counts files, devices and pipes together here.
+    pub io_bytes_per_sec: f64,
+    /// Sent plus received. None when not measured (needs admin rights).
+    pub net_bytes_per_sec: Option<f64>,
     /// Seconds since the Unix epoch. PID + start time identify a process even after PID reuse.
     pub start_time: u64,
 }
@@ -139,6 +145,8 @@ pub struct StartupEntry {
     pub command: String,
     pub location: String,
     pub hive: String,
+    /// False if switched off here or in Task Manager.
+    pub enabled: bool,
 }
 
 /// Windows service summary.

@@ -56,6 +56,9 @@ class DiskSensorDto
     [JsonPropertyName("life_pct")] public double? LifePct { get; set; }
     [JsonPropertyName("total_read_gb")] public double? TotalReadGb { get; set; }
     [JsonPropertyName("total_written_gb")] public double? TotalWrittenGb { get; set; }
+    [JsonPropertyName("power_on_hours")] public double? PowerOnHours { get; set; }
+    [JsonPropertyName("available_spare_pct")] public double? AvailableSparePct { get; set; }
+    [JsonPropertyName("warn_temp")] public double? WarnTemp { get; set; }
 }
 
 class BatterySensorDto
@@ -318,6 +321,7 @@ class Program
             else if (hardware.HardwareType == HardwareType.Storage)
             {
                 var diskDto = new DiskSensorDto { Name = hardware.Name };
+                double mainTemp = 0.0;
                 foreach (ISensor sensor in hardware.Sensors)
                 {
                     if (!sensor.Value.HasValue) continue;
@@ -328,10 +332,29 @@ class Program
                     if (sensor.SensorType == SensorType.Temperature && val > 0 && !IsTempLimit(nameLower))
                     {
                         if (val > diskDto.Temp) diskDto.Temp = Round1(val);
+                        if (nameLower == "temperature" || nameLower == "composite temperature") mainTemp = Round1(val);
+                    }
+                    else if (sensor.SensorType == SensorType.Temperature && val > 0 && nameLower.Contains("warning"))
+                    {
+                        diskDto.WarnTemp = Round1(val);
                     }
                     else if (sensor.SensorType == SensorType.Level && (nameLower.Contains("life") || nameLower.Contains("health")))
                     {
                         diskDto.LifePct = Round1(val);
+                    }
+                    // What older versions report instead of the life left
+                    else if (sensor.SensorType == SensorType.Level && nameLower == "percentage used")
+                    {
+                        diskDto.LifePct ??= Round1(Math.Max(0.0, 100.0 - val));
+                    }
+                    // Exact name: "Available Spare Threshold" is a limit.
+                    else if (sensor.SensorType == SensorType.Level && nameLower == "available spare")
+                    {
+                        diskDto.AvailableSparePct = Round1(val);
+                    }
+                    else if (sensor.SensorType == SensorType.Factor && nameLower == "power on hours" && val > 0)
+                    {
+                        diskDto.PowerOnHours = Round1(val);
                     }
                     else if (sensor.SensorType == SensorType.Data)
                     {
@@ -341,6 +364,8 @@ class Program
                             diskDto.TotalReadGb = Round1(val);
                     }
                 }
+                // The drive's limits refer to its main temperature. Extra sensors may run much hotter.
+                if (mainTemp > 0) diskDto.Temp = mainTemp;
                 dto.Disks.Add(diskDto);
             }
             else if (hardware.HardwareType == HardwareType.Memory)

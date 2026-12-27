@@ -2,11 +2,19 @@
 
 A native Windows performance monitor built with Rust and [egui](https://github.com/emilk/egui).
 
-- CPU, RAM, GPU, disk and network charts, per-process usage, 30 days of local history
-- Temperatures, fans, voltages and drive health through [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
-- Tools: find what locks a file, startup entries, Windows services, optional Task Manager replacement
+- CPU, RAM, GPU, disk and network charts; CPU, GPU, memory, I/O and network use per process
+- 30 days of local history with temperatures, and a "Why was it slow?" explanation for any moment
+- Temperatures, fans, voltages and an estimate of drive health through [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
+- Notifications for heat, full memory, full drives and programs whose memory keeps growing
+- Keeps running in the notification area; optional small always-on-top window
+- Tools: find what locks a file, switch startup entries on and off, Windows services, optional Task Manager replacement
 - Read-only MCP server for AI assistants
 - English and Vietnamese
+
+## Download
+
+Get `PCPerformance-win-x64.zip` from [Releases](https://github.com/kiuen123/PCPerformance/releases), unpack it and start
+`pc-performance.exe`. Nothing else has to be installed. The program is not signed, so Windows may warn before the first start.
 
 ## Build
 
@@ -26,12 +34,13 @@ If LibreHardwareMonitor is running with its Remote Web Server on port 8085, the 
 Otherwise it starts the bundled helper, and it switches between the two by itself.
 
 The app asks for administrator rights at startup, which most sensors, services and process actions
-need. If you decline, everything else still works.
+need, and network use per process. If you decline, everything else still works.
 
 ## MCP
 
-`pc-performance.exe --mcp` serves `get_system_snapshot`, `get_top_processes`, `get_history` and
-`get_ports` over stdio. It needs no administrator rights.
+`pc-performance.exe --mcp` serves `get_system_snapshot`, `get_top_processes`, `get_history`,
+`get_ports`, `get_sensors` and `get_disk_health` over stdio. It needs no administrator rights. Sensor data comes from the
+running app or from LibreHardwareMonitor.
 
 ```json
 { "mcpServers": { "pc-performance": { "command": "C:\\path\\to\\pc-performance.exe", "args": ["--mcp"] } } }

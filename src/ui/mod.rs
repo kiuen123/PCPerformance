@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 
 use crate::buffer::store::{MetricStore, ActiveTab};
 use crate::collector::lhm_client::LhmClient;
+use crate::tray;
 use crate::PersistedSettings;
 
 mod theme;
@@ -16,12 +17,18 @@ mod gpu_view;
 mod disk_view;
 mod history_view;
 mod network_view;
+mod overlay;
 mod process_view;
 mod sensors_view;
 mod settings_view;
 mod tools_view;
 mod translation;
 mod widgets;
+
+/// Viewport of the small always-on-top window.
+pub fn overlay_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("overlay")
+}
 
 /// Run a blocking call on a worker thread and repaint once its result is ready.
 fn spawn_job<T: Send + 'static>(ctx: &Context, job: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
@@ -71,6 +78,17 @@ impl PerfMonApp {
     }
 
     fn draw(&mut self, ctx: &Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && tray::should_hide_on_close(self.store.read().settings.close_to_tray) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_window();
+        }
+        if self.store.read().settings.overlay {
+            overlay::show(ctx, &self.store);
+        }
+        if tray::is_window_hidden() {
+            return; // still called about once a second, but nobody sees it
+        }
+
         // 1. Check for F11 key press to toggle fullscreen
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -139,12 +157,15 @@ impl eframe::App for PerfMonApp {
             theme: r_store.theme,
             network_unit: r_store.network_unit,
             dashboard_window: r_store.dashboard_window,
+            app: r_store.settings.clone(),
         };
         eframe::set_value(storage, eframe::APP_KEY, &settings);
     }
 
     fn on_exit(&mut self) {
         self.lhm_client.shutdown();
+        crate::collector::net_proc::stop();
+        tray::remove();
     }
 }
 
@@ -194,6 +215,9 @@ mod tests {
                 cpu_usage: 1.0,
                 gpu_usage: 1.0,
                 memory_bytes: 1,
+                private_bytes: 1,
+                io_bytes_per_sec: 1.0,
+                net_bytes_per_sec: Some(1.0),
                 start_time: pid as u64,
             })
             .collect();

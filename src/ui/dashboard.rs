@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Pos2, Rect, RichText, ScrollArea, Ui, Vec2};
 use parking_lot::RwLock;
 
@@ -1005,9 +1006,71 @@ fn top_processes_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     });
 }
 
+/// Newest alerts and processes with growing memory. Draws nothing when there are none.
+fn alerts_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, gap: f32) {
+    let (lang, alerts, leaks) = {
+        let r = store.read();
+        let leak_count = if r.settings.alerts.memory_leaks { 5 } else { 0 };
+        (
+            r.language,
+            r.alerts.iter().take(3).cloned().collect::<Vec<_>>(),
+            r.leaks.iter().take(leak_count).cloned().collect::<Vec<_>>(),
+        )
+    };
+    if alerts.is_empty() && leaks.is_empty() {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let is_en = lang == AppLanguage::English;
+
+    widgets::bento_card(ui, &ctx, |ui| {
+        let secondary = |text: String| RichText::new(text).color(theme::text_secondary(&ctx)).size(theme::TYPE_BODY);
+        let primary = |text: String| RichText::new(text).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY);
+
+        ui.label(
+            RichText::new(if is_en { "Recent alerts" } else { "Cảnh báo gần đây" })
+                .color(theme::text_primary(&ctx))
+                .size(theme::TYPE_TITLE)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        let today = Local::now().date_naive();
+        for alert in &alerts {
+            let time = DateTime::from_timestamp(alert.ts, 0).map(|t| t.with_timezone(&Local));
+            let time = time.map(|t| t.format(if t.date_naive() == today { "%H:%M" } else { "%d/%m %H:%M" }).to_string());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(secondary(time.unwrap_or_default()));
+                ui.label(primary(alert.title.clone()).strong());
+                ui.label(primary(alert.message.clone()));
+            });
+        }
+
+        if !leaks.is_empty() {
+            if !alerts.is_empty() {
+                ui.add_space(6.0);
+            }
+            ui.label(secondary(if is_en { "Memory keeps growing" } else { "Bộ nhớ tăng liên tục" }.to_string()).strong());
+            for leak in &leaks {
+                let growth = format_bytes(leak.to_bytes.saturating_sub(leak.from_bytes));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(primary(trim_name(&leak.name, 40)));
+                    ui.label(secondary(format!("PID {}", leak.target.pid)));
+                    ui.label(primary(if is_en {
+                        format!("+{growth} in {:.1} hours", leak.hours)
+                    } else {
+                        format!("+{growth} trong {:.1} giờ", leak.hours)
+                    }));
+                });
+            }
+        }
+    });
+    ui.add_space(gap);
+}
+
 /// Framed Dashboard organized into 6 clean dedicated frames:
 /// Row 1: CPU + RAM | Row 2: GPU (1/3, vertical stack) + Disk (2/3, 2 cols)
 /// Row 3: Network (per interface dual RX/TX) | Row 4: Top Processes (CPU/GPU/RAM top 5).
+/// Recent alerts come first when there are any.
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let gap = 12.0_f32;
 
@@ -1017,6 +1080,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
             ScrollArea::vertical().show(ui, |ui| {
                 let total_w = ui.available_width();
                 let is_side_by_side = total_w >= 860.0;
+
+                alerts_panel(ui, store, gap);
 
                 // ─── Row 1: CPU (left) + RAM (right) side by side ──────────────────
                 if is_side_by_side {

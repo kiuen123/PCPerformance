@@ -130,6 +130,58 @@ fn split_key(key: &str) -> Option<(windows::Win32::System::Registry::HKEY, &str)
     }
 }
 
+#[cfg(windows)]
+fn reg_binary(key: &str, name: &str) -> Option<Vec<u8>> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_BINARY};
+
+    let (root, path) = split_key(key)?;
+    let mut data = [0u8; 64];
+    let mut len = data.len() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            root,
+            &HSTRING::from(path),
+            &HSTRING::from(name),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    result.ok().ok()?;
+    Some(data[..len as usize].to_vec())
+}
+
+#[cfg(windows)]
+fn reg_set_binary(key: &str, name: &str, data: &[u8]) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegSetKeyValueW, REG_BINARY};
+
+    let (root, path) = split_key(key).ok_or("Unknown registry key")?;
+    let result = unsafe {
+        RegSetKeyValueW(
+            root,
+            &HSTRING::from(path),
+            &HSTRING::from(name),
+            REG_BINARY.0,
+            Some(data.as_ptr().cast()),
+            data.len() as u32,
+        )
+    };
+    result.ok().map_err(|e| e.message().trim().to_string())
+}
+
+#[cfg(not(windows))]
+fn reg_binary(_key: &str, _name: &str) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(not(windows))]
+fn reg_set_binary(_key: &str, _name: &str, _data: &[u8]) -> Result<(), String> {
+    Err("Only supported on Windows".to_string())
+}
+
 /// Write a text value (creating the key if needed), or delete it when `data` is None.
 #[cfg(windows)]
 fn reg_set(key: &str, name: &str, data: Option<&str>) -> Result<(), String> {
@@ -175,15 +227,39 @@ pub fn collect_startup_entries() -> Vec<StartupEntry> {
     for (hive, key) in keys {
         for (name, command) in reg_values(key) {
             entries.push(StartupEntry {
-                name,
+                name: name.clone(),
                 command,
                 location: key.to_string(),
                 hive: hive.to_string(),
+                enabled: startup_enabled(reg_binary(&approved_key(hive), &name).as_deref()),
             });
         }
     }
 
     entries
+}
+
+/// Where Windows and Task Manager keep whether an entry of the Run key is switched on.
+fn approved_key(hive: &str) -> String {
+    format!(r"{hive}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")
+}
+
+/// The first byte is odd for a disabled entry; entries never switched off have no value.
+fn startup_enabled(approved: Option<&[u8]>) -> bool {
+    approved.and_then(|data| data.first()).is_none_or(|flag| flag & 1 == 0)
+}
+
+/// Switch a startup entry on or off the way Task Manager does. The entry itself stays.
+pub fn set_startup_enabled(hive: &str, name: &str, enabled: bool) -> Result<(), String> {
+    // 4 bytes of flags, then the time it was disabled as a FILETIME (0 when enabled).
+    let mut data = [0u8; 12];
+    data[0] = if enabled { 2 } else { 3 };
+    if !enabled {
+        let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let filetime = (since_1970.as_secs() + 11_644_473_600) * 10_000_000;
+        data[4..].copy_from_slice(&filetime.to_le_bytes());
+    }
+    reg_set_binary(&approved_key(hive), name, &data)
 }
 
 /// Delete a startup entry from its Run registry key.
@@ -297,28 +373,51 @@ pub fn repair_taskmgr_replacement() {
 /// Check if the current process has admin privileges.
 #[cfg(windows)]
 pub fn is_elevated() -> bool {
+    unsafe { has_elevated_token(windows::Win32::System::Threading::GetCurrentProcess()) }
+}
+
+/// Check if another process has admin privileges. If it cannot be examined it is taken to have them.
+#[cfg(windows)]
+pub fn is_process_elevated(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let elevated = has_elevated_token(process);
+        let _ = CloseHandle(process);
+        elevated
+    }
+}
+
+#[cfg(windows)]
+unsafe fn has_elevated_token(process: windows::Win32::Foundation::HANDLE) -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::OpenProcessToken;
 
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut _),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
+    let mut token = HANDLE::default();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+        return false;
     }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size = 0u32;
+    let ok = GetTokenInformation(
+        token,
+        TokenElevation,
+        Some(&mut elevation as *mut _ as *mut _),
+        std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+        &mut size,
+    )
+    .is_ok();
+    let _ = CloseHandle(token);
+    ok && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_process_elevated(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -360,12 +459,17 @@ mod tests {
         let key = format!(r"HKCU\{path}");
         let (name, data) = ("Ứng dụng REG_ĐỌC", "\"C:\\Phần mềm\\ứng dụng.exe\" -q");
 
+        reg_set_binary(&key, "bin", &[3, 0, 0]).unwrap();
+        let binary = reg_binary(&key, "bin");
+        reg_set(&key, "bin", None).unwrap();
         reg_set(&key, name, Some(data)).unwrap();
         let stored = reg_values(&key);
         let deleted = reg_set(&key, name, None);
         let left = reg_values(&key);
         let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(path)) };
 
+        assert_eq!(binary.as_deref(), Some(&[3u8, 0, 0][..]));
+        assert!(!startup_enabled(binary.as_deref()) && startup_enabled(None) && startup_enabled(Some(&[2])));
         assert_eq!(stored, vec![(name.to_string(), data.to_string())]);
         assert!(deleted.is_ok() && left.is_empty());
         assert!(reg_set(&key, name, None).is_err(), "deleting a missing value must be reported");
@@ -383,6 +487,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn system_tools_run_from_system32() {
+        assert_eq!(is_elevated(), is_process_elevated(std::process::id()));
         assert!(collect_services().iter().any(|s| s.state == "Running"));
         assert!(control_service("NoSuchServicePcPerf", false).is_err());
     }

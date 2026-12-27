@@ -1,10 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 use sysinfo::{Pid, Process, System};
 use crate::buffer::store::MetricStore;
 #[cfg(windows)]
 use crate::collector::file_lock::filetime_to_unix_secs;
+use crate::collector::net_proc::NetMonitor;
 use crate::utils::{ProcessAction, ProcessInfo, ProcessPriority, ProcessTarget};
 
 /// Look up the process the user picked. Refuses if the PID was reused by another process.
@@ -150,8 +152,51 @@ fn set_process_priority(_pid: u32, _prio: ProcessPriority) -> Result<(), String>
     Err("Priority is only supported on Windows".to_string())
 }
 
-/// Build the process list from `sys`. The view decides the order.
-pub fn collect_processes(sys: &System, gpu_by_pid: &HashMap<u32, f32>) -> Vec<ProcessInfo> {
+/// Turns the running byte counters of each process into rates.
+#[derive(Default)]
+pub struct ProcessSampler {
+    /// Total I/O bytes at the last sample, by (PID, start time).
+    last_io: HashMap<(u32, u64), u64>,
+    last_time: Option<Instant>,
+    net: Option<NetMonitor>,
+}
+
+impl ProcessSampler {
+    pub fn new() -> Self {
+        Self { net: NetMonitor::start(), ..Default::default() }
+    }
+
+    /// Refresh `sys` and build the process list. The view decides the order.
+    pub fn sample(&mut self, sys: &mut System, gpu_by_pid: &HashMap<u32, f32>) -> Vec<ProcessInfo> {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let now = Instant::now();
+        let secs = self.last_time.replace(now).map(|t| (now - t).as_secs_f64());
+        let net = self.net.as_ref().and_then(NetMonitor::take_bytes_by_pid);
+
+        let mut procs = collect_processes(sys, gpu_by_pid);
+        let mut io = HashMap::with_capacity(procs.len());
+        for p in &mut procs {
+            let key = (p.pid, p.start_time);
+            let usage = sys.process(Pid::from_u32(p.pid)).map(|sp| sp.disk_usage()).unwrap_or_default();
+            let total = usage.total_read_bytes.saturating_add(usage.total_written_bytes);
+            p.io_bytes_per_sec = rate(self.last_io.get(&key).map(|last| total.saturating_sub(*last)), secs);
+            p.net_bytes_per_sec = net.as_ref().map(|n| rate(Some(n.get(&p.pid).copied().unwrap_or(0)), secs));
+            io.insert(key, total);
+        }
+        self.last_io = io;
+        procs
+    }
+}
+
+/// Bytes per second; 0 until there are two readings.
+fn rate(bytes: Option<u64>, secs: Option<f64>) -> f64 {
+    match (bytes, secs) {
+        (Some(bytes), Some(secs)) if secs > 0.0 => bytes as f64 / secs,
+        _ => 0.0,
+    }
+}
+
+fn collect_processes(sys: &System, gpu_by_pid: &HashMap<u32, f32>) -> Vec<ProcessInfo> {
     // sysinfo reports 100% per logical CPU; show the share of the whole CPU like the system total.
     let cpus = sys.cpus().len().max(1) as f32;
     sys.processes()
@@ -164,6 +209,9 @@ pub fn collect_processes(sys: &System, gpu_by_pid: &HashMap<u32, f32>) -> Vec<Pr
             cpu_usage: p.cpu_usage() / cpus,
             gpu_usage: gpu_by_pid.get(&pid.as_u32()).copied().unwrap_or(0.0),
             memory_bytes: p.memory(),
+            private_bytes: p.virtual_memory(),
+            io_bytes_per_sec: 0.0,
+            net_bytes_per_sec: None,
             start_time: p.start_time(),
         })
         .collect()
@@ -204,6 +252,22 @@ mod tests {
     fn tree_survives_a_parent_cycle() {
         let procs = [(1, Some(2), 10), (2, Some(1), 10)];
         assert_eq!(tree_kill_order(&procs, 1), vec![2, 1]);
+    }
+
+    #[test]
+    fn io_rate_counts_only_new_bytes() {
+        let mut sys = System::new();
+        let mut sampler = ProcessSampler::default();
+        let me = std::process::id();
+        let io = |procs: Vec<ProcessInfo>| procs.into_iter().find(|p| p.pid == me).unwrap().io_bytes_per_sec;
+        assert_eq!(io(sampler.sample(&mut sys, &HashMap::new())), 0.0);
+
+        let path = std::env::temp_dir().join(format!("pcperf_io_{me}"));
+        std::fs::write(&path, vec![1u8; 8 << 20]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rate = io(sampler.sample(&mut sys, &HashMap::new()));
+        let _ = std::fs::remove_file(&path);
+        assert!(rate > 1e6, "{rate}");
     }
 
     #[cfg(windows)]
