@@ -1,4 +1,5 @@
 use crate::buffer::store::MetricStore;
+use crate::collector::record_or_clear;
 use crate::utils::DataPoint;
 
 fn get_cpu_temp_from_sysinfo(components: &sysinfo::Components) -> Option<f64> {
@@ -15,11 +16,9 @@ fn get_cpu_temp_from_sysinfo(components: &sysinfo::Components) -> Option<f64> {
         {
             if let Some(temp_f32) = component.temperature() {
                 let temp = temp_f32 as f64;
-                if temp > 0.0 && temp < 130.0 {
-                    if temp > max_temp {
-                        max_temp = temp;
-                        found = true;
-                    }
+                if temp > max_temp && temp < 130.0 {
+                    max_temp = temp;
+                    found = true;
                 }
             }
         }
@@ -94,12 +93,10 @@ pub fn collect_cpu(
     }
 
     // 4. CPU Temperature via LHM Client & Fallbacks
-    let temp_val = get_cpu_temperature(components, lhm_client).unwrap_or(0.0);
-    store.cpu_temp.push(DataPoint::new(time, temp_val));
+    record_or_clear(&mut store.cpu_temp, time, get_cpu_temperature(components, lhm_client));
 
     // 5. CPU Package Power (Watts) via LHM Client
-    let power_w = lhm_client.get_cpu_power().unwrap_or(0.0);
-    store.cpu_power.push(DataPoint::new(time, power_w));
+    record_or_clear(&mut store.cpu_power, time, lhm_client.get_cpu_power());
 }
 
 /// Helper to collect CPU metadata at startup

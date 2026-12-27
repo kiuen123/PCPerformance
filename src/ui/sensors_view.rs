@@ -2,7 +2,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Frame, RichText, ScrollArea, Ui};
 use parking_lot::RwLock;
 
-use crate::buffer::store::MetricStore;
+use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::collector::lhm_client::SensorSource;
 use crate::ui::translation::tr;
 use crate::ui::{theme, widgets};
@@ -13,6 +13,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
         (r.lhm_sensors.clone(), r.language)
     };
     let ctx = ui.ctx().clone();
+    let is_en = lang == AppLanguage::English;
 
     Frame::NONE
         .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
@@ -86,15 +87,25 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                     ui.add_space(12.0);
                 }
 
-                if !snap.fans.is_empty() {
+                let active_fans: Vec<_> = snap.fans.iter().filter(|f| f.rpm.round() > 0.0).collect();
+                let hidden_fans = snap.fans.len() - active_fans.len();
+                if !active_fans.is_empty() || hidden_fans > 0 {
                     sensor_section(ui, &ctx, tr(lang, "sensors_fans"), tr(lang, "sensors_fans_sub"), |ui| {
-                        for f in &snap.fans {
+                        for f in &active_fans {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("{} ({})", f.name, f.hardware)).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format!("{:.0} RPM", f.rpm)).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY).strong());
                                 });
                             });
+                        }
+                        if hidden_fans > 0 {
+                            let hidden_msg = if is_en {
+                                format!("{} fan header(s) hidden (0 RPM)", hidden_fans)
+                            } else {
+                                format!("Đang ẩn {} cổng quạt (0 RPM)", hidden_fans)
+                            };
+                            ui.label(RichText::new(hidden_msg).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                         }
                     });
                     ui.add_space(12.0);

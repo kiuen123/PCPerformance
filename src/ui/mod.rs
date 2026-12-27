@@ -1,3 +1,4 @@
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use eframe::egui::{self, Context, CentralPanel, SidePanel};
 use parking_lot::RwLock;
@@ -22,6 +23,28 @@ mod tools_view;
 mod translation;
 mod widgets;
 
+/// Run a blocking call on a worker thread and repaint once its result is ready.
+fn spawn_job<T: Send + 'static>(ctx: &Context, job: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Take the result of a `spawn_job` call if it is ready; the slot is emptied once the job ended.
+fn poll_job<T>(slot: &mut Option<Receiver<T>>) -> Option<T> {
+    let result = match slot.as_ref()?.try_recv() {
+        Ok(value) => Some(value),
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => None,
+    };
+    *slot = None;
+    result
+}
+
 /// Main application structure managing the shared metric store thread interface.
 pub struct PerfMonApp {
     store: Arc<RwLock<MetricStore>>,
@@ -30,7 +53,7 @@ pub struct PerfMonApp {
     history_state: history_view::HistoryViewState,
     tools_state: tools_view::ToolsViewState,
     port_filter: String,
-    taskmgr_status: String,
+    taskmgr_state: settings_view::TaskmgrState,
 }
 
 impl PerfMonApp {
@@ -43,13 +66,11 @@ impl PerfMonApp {
             history_state: history_view::HistoryViewState::default(),
             tools_state: tools_view::ToolsViewState::default(),
             port_filter: String::new(),
-            taskmgr_status: String::new(),
+            taskmgr_state: settings_view::TaskmgrState::default(),
         }
     }
-}
 
-impl eframe::App for PerfMonApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn draw(&mut self, ctx: &Context) {
         // 1. Check for F11 key press to toggle fullscreen
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -82,6 +103,10 @@ impl eframe::App for PerfMonApp {
                 sidebar::render_sidebar(ui, &self.store);
             });
             
+        if active_tab != ActiveTab::History {
+            self.history_state.unload();
+        }
+
         // 5. Render Main Active Tab Content
         CentralPanel::default().show(ctx, |ui| {
             match active_tab {
@@ -95,9 +120,15 @@ impl eframe::App for PerfMonApp {
                 ActiveTab::History => history_view::render(ui, &self.store, &mut self.history_state),
                 ActiveTab::Sensors => sensors_view::render(ui, &self.store),
                 ActiveTab::Tools => tools_view::render(ui, &self.store, &mut self.tools_state),
-                ActiveTab::Settings => settings_view::render(ui, &self.store, &mut self.taskmgr_status),
+                ActiveTab::Settings => settings_view::render(ui, &self.store, &mut self.taskmgr_state),
             }
         });
+    }
+}
+
+impl eframe::App for PerfMonApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -114,5 +145,100 @@ impl eframe::App for PerfMonApp {
 
     fn on_exit(&mut self) {
         self.lhm_client.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::store::{AppLanguage, BUFFER_CAPACITY};
+    use crate::buffer::RingBuffer;
+    use crate::utils::{DataPoint, DiskInfo, GpuInfo, GpuVendor, ProcessInfo};
+
+    fn fill(buf: &mut RingBuffer<DataPoint>) {
+        for i in 0..400 {
+            buf.push(DataPoint::new(i as f64, (i % 100) as f64));
+        }
+    }
+
+    fn populate(store: &mut MetricStore) {
+        store.system_info.gpus = vec![GpuInfo {
+            name: "GPU".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_total_bytes: 1 << 30,
+            shared_ram_total_bytes: 1 << 30,
+        }];
+        store.init_gpu_buffers(1);
+        store.init_cpu_core_buffers(28);
+        store.disks = vec![DiskInfo {
+            name: "D".into(),
+            mount_point: "C:\\".into(),
+            total_bytes: 100,
+            available_bytes: 40,
+            fs_type: "NTFS".into(),
+            is_removable: false,
+            drive_letter: Some("C:".into()),
+            active_time_pct: Some(3.0),
+            read_bytes_per_sec: 1.0,
+            write_bytes_per_sec: 1.0,
+            disk_type: "SSD".into(),
+            temperature_c: Some(38.0),
+        }];
+        store.disk_history.insert("C:\\".into(), RingBuffer::new(BUFFER_CAPACITY));
+        let procs: Vec<ProcessInfo> = (1..200)
+            .map(|pid| ProcessInfo {
+                pid,
+                parent_pid: Some(pid / 2),
+                name: format!("p{pid}"),
+                exe_path: None,
+                cpu_usage: 1.0,
+                gpu_usage: 1.0,
+                memory_bytes: 1,
+                start_time: pid as u64,
+            })
+            .collect();
+        crate::collector::process::store_processes(store, procs);
+        store.process_tree_view = true;
+        for buf in [&mut store.cpu_total, &mut store.cpu_temp, &mut store.ram_percent, &mut store.net_rx, &mut store.net_tx] {
+            fill(buf);
+        }
+        fill(&mut store.gpu_usage[0]);
+        store.cpu_per_core.iter_mut().for_each(fill);
+        store.disk_history.values_mut().for_each(fill);
+    }
+
+    /// Every tab must draw without panicking, both before the first samples arrive and with data.
+    #[test]
+    fn every_tab_draws() {
+        let store = Arc::new(RwLock::new(MetricStore::new()));
+        let mut app = PerfMonApp::new(Arc::clone(&store), LhmClient::new());
+        let ctx = Context::default();
+        for with_data in [false, true] {
+            if with_data {
+                populate(&mut store.write());
+            }
+            for lang in [AppLanguage::English, AppLanguage::Vietnamese] {
+                for collapsed in [false, true] {
+                    for tab in [
+                        ActiveTab::Dashboard, ActiveTab::Cpu, ActiveTab::Memory, ActiveTab::Gpu, ActiveTab::Disk, ActiveTab::Network,
+                        ActiveTab::Processes, ActiveTab::History, ActiveTab::Sensors, ActiveTab::Tools, ActiveTab::Settings,
+                    ] {
+                        {
+                            let mut s = store.write();
+                            (s.language, s.active_tab, s.sidebar_collapsed) = (lang, tab, collapsed);
+                        }
+                        for size in [egui::vec2(720.0, 480.0), egui::vec2(1900.0, 1000.0)] {
+                            let input = egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                                ..Default::default()
+                            };
+                            let out = ctx.run(input, |ctx| app.draw(ctx));
+                            assert!(out.shapes.len() > 5, "{tab:?} drew nothing");
+                        }
+                    }
+                }
+            }
+        }
+        app.lhm_client.shutdown();
     }
 }

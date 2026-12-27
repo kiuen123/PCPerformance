@@ -1,19 +1,22 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::Value;
 
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
+use crate::collector::system_tools;
 
 const LHM_WEB_ADDR: &str = "127.0.0.1:8085";
+/// Readings older than this are treated as missing rather than shown as current.
+const MAX_READING_AGE: Duration = Duration::from_secs(5);
+/// Minimum time between two starts of the helper, and how long it may stay silent.
+const HELPER_RESTART_DELAY: Duration = Duration::from_secs(10);
+const HELPER_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SensorSource {
@@ -45,11 +48,11 @@ pub struct VoltageSensor {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct GpuSensor {
     pub name: String,
-    pub load: f64,
+    pub load: Option<f64>,
     pub temp: f64,
     pub power: f64,
     pub clock: f64,
-    pub fan_pct: f64,
+    pub fan_pct: Option<f64>,
     #[allow(dead_code)]
     pub fan_rpm: f64,
 }
@@ -89,7 +92,6 @@ struct LhmTelemetry {
     pub cpu_load: Option<f64>,
     pub cpu_power: Option<f64>,
     pub cpu_clock: Option<f64>,
-    pub disk_temp: Option<f64>,
     pub memory_temp: Option<f64>,
     #[serde(default)]
     pub fans: Vec<FanSensor>,
@@ -102,77 +104,87 @@ struct LhmTelemetry {
     pub battery: Option<BatterySensor>,
 }
 
+/// Headline CPU/GPU values. None when the source does not report them.
+#[derive(Clone, Copy, Default)]
+struct Readings {
+    cpu_temp: Option<f64>,
+    gpu_temp: Option<f64>,
+    cpu_load: Option<f64>,
+    cpu_power: Option<f64>,
+    cpu_clock: Option<f64>,
+}
+
+#[derive(Default)]
+struct SensorState {
+    readings: Readings,
+    snapshot: LhmSnapshot,
+    updated: Option<Instant>,
+}
+
+impl SensorState {
+    fn is_live(&self) -> bool {
+        self.updated.is_some_and(|t| t.elapsed() < MAX_READING_AGE)
+    }
+}
+
+fn positive(v: f64) -> Option<f64> {
+    (v > 0.0).then_some(v)
+}
+
+/// Drives and memory modules also list their limits (e.g. "Critical Temperature") as temperatures.
+fn is_temp_limit(name_lower: &str) -> bool {
+    ["warning", "critical", "limit", "threshold", "distance"].iter().any(|w| name_lower.contains(w))
+}
+
+#[derive(Default)]
 struct SharedState {
-    cpu_temp_bits: AtomicU64,
-    gpu_temp_bits: AtomicU64,
-    cpu_load_bits: AtomicU64,
-    cpu_power_bits: AtomicU64,
-    cpu_clock_bits: AtomicU64,
-    disk_temp_bits: AtomicU64,
-    snapshot: RwLock<LhmSnapshot>,
+    state: RwLock<SensorState>,
 }
 
 impl SharedState {
-    fn new() -> Self {
-        Self {
-            cpu_temp_bits: AtomicU64::new(0f64.to_bits()),
-            gpu_temp_bits: AtomicU64::new(0f64.to_bits()),
-            cpu_load_bits: AtomicU64::new(0f64.to_bits()),
-            cpu_power_bits: AtomicU64::new(0f64.to_bits()),
-            cpu_clock_bits: AtomicU64::new(0f64.to_bits()),
-            disk_temp_bits: AtomicU64::new(0f64.to_bits()),
-            snapshot: RwLock::new(LhmSnapshot::default()),
-        }
+    fn publish(&self, readings: Readings, snapshot: LhmSnapshot) {
+        *self.state.write() = SensorState { readings, snapshot, updated: Some(Instant::now()) };
     }
 
-    fn set_source(&self, source: SensorSource) {
-        self.snapshot.write().source = source;
+    /// Record which source is expected while there is no data from it.
+    fn set_source_without_data(&self, source: SensorSource) {
+        *self.state.write() = SensorState {
+            snapshot: LhmSnapshot { source, ..Default::default() },
+            ..Default::default()
+        };
     }
 
-    fn store_scalars(&self, cpu_temp: f64, gpu_temp: f64, cpu_load: f64, cpu_power: f64, cpu_clock: f64, disk_temp: f64) {
-        if cpu_temp > 0.0 {
-            self.cpu_temp_bits.store(cpu_temp.to_bits(), Ordering::Relaxed);
-        }
-        if gpu_temp > 0.0 {
-            self.gpu_temp_bits.store(gpu_temp.to_bits(), Ordering::Relaxed);
-        }
-        if cpu_load > 0.0 {
-            self.cpu_load_bits.store(cpu_load.to_bits(), Ordering::Relaxed);
-        }
-        if cpu_power > 0.0 {
-            self.cpu_power_bits.store(cpu_power.to_bits(), Ordering::Relaxed);
-        }
-        if cpu_clock > 0.0 {
-            self.cpu_clock_bits.store(cpu_clock.to_bits(), Ordering::Relaxed);
-        }
-        if disk_temp > 0.0 {
-            self.disk_temp_bits.store(disk_temp.to_bits(), Ordering::Relaxed);
-        }
+    fn is_live(&self) -> bool {
+        self.state.read().is_live()
+    }
+
+    fn live_readings(&self) -> Readings {
+        let state = self.state.read();
+        if state.is_live() { state.readings } else { Readings::default() }
     }
 
     fn parse_and_store_helper(&self, line: &str) {
-        if !line.starts_with('{') {
+        let Ok(t) = serde_json::from_str::<LhmTelemetry>(line) else {
             return;
-        }
-        if let Ok(t) = serde_json::from_str::<LhmTelemetry>(line) {
-            self.store_scalars(
-                t.cpu_temp.unwrap_or(0.0),
-                t.gpu_temp.unwrap_or(0.0),
-                t.cpu_load.unwrap_or(0.0),
-                t.cpu_power.unwrap_or(0.0),
-                t.cpu_clock.unwrap_or(0.0),
-                t.disk_temp.unwrap_or(0.0),
-            );
-
-            let mut snap = self.snapshot.write();
-            snap.source = SensorSource::Helper;
-            snap.memory_temp = t.memory_temp.filter(|v| *v > 0.0);
-            snap.fans = t.fans;
-            snap.voltages = t.voltages;
-            snap.gpus = t.gpus;
-            snap.disks = t.disks;
-            snap.battery = t.battery;
-        }
+        };
+        self.publish(
+            Readings {
+                cpu_temp: t.cpu_temp.and_then(positive),
+                gpu_temp: t.gpu_temp.and_then(positive),
+                cpu_load: t.cpu_load.and_then(positive),
+                cpu_power: t.cpu_power.and_then(positive),
+                cpu_clock: t.cpu_clock.and_then(positive),
+            },
+            LhmSnapshot {
+                source: SensorSource::Helper,
+                memory_temp: t.memory_temp.and_then(positive),
+                fans: t.fans,
+                voltages: t.voltages,
+                gpus: t.gpus,
+                disks: t.disks,
+                battery: t.battery,
+            },
+        );
     }
 
     /// Parse the recursive JSON tree served by LibreHardwareMonitor's Remote Web Server (/data.json).
@@ -184,6 +196,9 @@ impl SharedState {
 
         let mut acc = WebAcc::default();
         walk_lhm_node(&root, "", "", &mut acc);
+        if !acc.found_hardware {
+            return false; // some other program is using the port
+        }
 
         let cpu_temp = if acc.cpu_package_temp > 0.0 {
             acc.cpu_package_temp
@@ -203,22 +218,31 @@ impl SharedState {
             acc.cpu_any_clock
         };
 
-        self.store_scalars(cpu_temp, acc.gpu_temp, acc.cpu_load, acc.cpu_power, cpu_clock, acc.disk_temp);
-
-        let mut snap = self.snapshot.write();
-        snap.source = SensorSource::ExternalWeb;
-        snap.memory_temp = if acc.memory_temp > 0.0 { Some(acc.memory_temp) } else { None };
-        snap.fans = acc.fans;
-        snap.voltages = acc.voltages;
-        snap.gpus = acc.gpus;
-        snap.disks = acc.disks;
-        snap.battery = acc.battery;
+        self.publish(
+            Readings {
+                cpu_temp: positive(cpu_temp),
+                gpu_temp: positive(acc.gpu_temp),
+                cpu_load: positive(acc.cpu_load),
+                cpu_power: positive(acc.cpu_power),
+                cpu_clock: positive(cpu_clock),
+            },
+            LhmSnapshot {
+                source: SensorSource::ExternalWeb,
+                memory_temp: positive(acc.memory_temp),
+                fans: acc.fans,
+                voltages: acc.voltages,
+                gpus: acc.gpus,
+                disks: acc.disks,
+                battery: acc.battery,
+            },
+        );
         true
     }
 }
 
 #[derive(Default)]
 struct WebAcc {
+    found_hardware: bool,
     cpu_package_temp: f64,
     cpu_tdie_temp: f64,
     cpu_core_max_temp: f64,
@@ -230,7 +254,6 @@ struct WebAcc {
     cpu_clock_count: u32,
     cpu_any_clock: f64,
     gpu_temp: f64,
-    disk_temp: f64,
     memory_temp: f64,
     fans: Vec<FanSensor>,
     voltages: Vec<VoltageSensor>,
@@ -256,8 +279,7 @@ fn detect_hw_kind(node: &Value) -> Option<&'static str> {
     } else if img.contains("mainboard") || img.contains("chip") {
         Some("mb")
     } else if img.contains("nvidia") || img.contains("ati") || img.contains("amd") || img.contains("intel") {
-        // Intel icon can be cpu too, checked above
-        if img.contains("cpu") { Some("cpu") } else { Some("gpu") }
+        Some("gpu")
     } else if img.contains("hdd") || img.contains("ssd") || img.contains("nvme") {
         Some("storage")
     } else if img.contains("ram") {
@@ -293,14 +315,16 @@ fn collect_gpu_node(node: &Value, name: &str, acc: &mut WebAcc) {
                             gpu.temp = val;
                         }
                     }
-                    "load" if lower.contains("core") && val >= 0.0 => gpu.load = val,
+                    "load" if lower.contains("core") && val >= 0.0 => gpu.load = Some(val),
+                    // Integrated GPUs only report Direct3D engines
+                    "load" if lower == "d3d 3d" && val >= 0.0 => gpu.load = gpu.load.or(Some(val)),
                     "powers" if val > 0.0 => {
                         if gpu.power == 0.0 || lower.contains("package") || lower.contains("total") || lower.contains("core") {
                             gpu.power = val;
                         }
                     }
                     "clocks" if lower.contains("core") && val > 0.0 => gpu.clock = val,
-                    "controls" if lower.contains("fan") && val >= 0.0 => gpu.fan_pct = val,
+                    "controls" if lower.contains("fan") && val >= 0.0 => gpu.fan_pct = Some(val),
                     "fans" if val >= 0.0 && gpu.fan_rpm == 0.0 => gpu.fan_rpm = val,
                     _ => {}
                 }
@@ -338,7 +362,7 @@ fn collect_storage_node(node: &Value, name: &str, acc: &mut WebAcc) {
         if let Some(val_str) = n.get("Value").and_then(|v| v.as_str()) {
             if let Some(val) = parse_lhm_number(val_str) {
                 match next_cat {
-                    "temperatures" if val > 0.0 => {
+                    "temperatures" if val > 0.0 && !is_temp_limit(&lower) => {
                         if val > disk.temp { disk.temp = val; }
                     }
                     "levels" if lower.contains("life") || lower.contains("health") => {
@@ -362,9 +386,6 @@ fn collect_storage_node(node: &Value, name: &str, acc: &mut WebAcc) {
         }
     }
     walk_disk(node, "", &mut disk);
-    if disk.temp > acc.disk_temp {
-        acc.disk_temp = disk.temp;
-    }
     acc.disks.push(disk);
 }
 
@@ -372,6 +393,7 @@ fn walk_lhm_node(node: &Value, hw_kind: &str, hw_name: &str, acc: &mut WebAcc) {
     let text = node.get("Text").and_then(|v| v.as_str()).unwrap_or("");
     let lower = text.to_lowercase();
     let detected = detect_hw_kind(node);
+    acc.found_hardware |= detected.is_some();
 
     // Dispatch dedicated collectors for GPU and Storage hardware nodes
     if let Some("gpu") = detected {
@@ -416,7 +438,7 @@ fn walk_lhm_node(node: &Value, hw_kind: &str, hw_name: &str, acc: &mut WebAcc) {
 
             match next_kind {
                 "cpu" => {
-                    if is_temp && val > 0.0 {
+                    if is_temp && val > 0.0 && !is_temp_limit(&lower) {
                         if lower.contains("package") { acc.cpu_package_temp = val; }
                         else if lower.contains("tdie") || lower.contains("tctl") { acc.cpu_tdie_temp = val; }
                         else if (lower.contains("core") || lower.contains("ccd")) && lower.contains("max") { acc.cpu_core_max_temp = val; }
@@ -424,9 +446,10 @@ fn walk_lhm_node(node: &Value, hw_kind: &str, hw_name: &str, acc: &mut WebAcc) {
                     } else if is_load && lower.contains("total") {
                         acc.cpu_load = val;
                     } else if is_power && val > 0.0 {
-                        if lower.contains("package") || lower.contains("total") {
-                            acc.cpu_power = val;
-                        } else if acc.cpu_power == 0.0 && lower.contains("cpu") {
+                        if lower.contains("package")
+                            || lower.contains("total")
+                            || (acc.cpu_power == 0.0 && lower.contains("cpu"))
+                        {
                             acc.cpu_power = val;
                         }
                     } else if is_clock && val > 0.0 && !lower.contains("bus") && !lower.contains("memory") {
@@ -444,7 +467,7 @@ fn walk_lhm_node(node: &Value, hw_kind: &str, hw_name: &str, acc: &mut WebAcc) {
                     }
                 }
                 "memory" => {
-                    if is_temp && val > acc.memory_temp {
+                    if is_temp && !is_temp_limit(&lower) && val > acc.memory_temp {
                         acc.memory_temp = val;
                     }
                 }
@@ -486,43 +509,34 @@ fn fetch_lhm_web_json() -> Option<String> {
     );
     stream.write_all(req.as_bytes()).ok()?;
 
+    // Generous cap; a real sensor tree is around 100 KB.
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).ok()?;
-    let text = String::from_utf8_lossy(&resp);
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    if !head.starts_with("HTTP/1.") || !head.contains(" 200 ") {
+    stream.take(16 * 1024 * 1024).read_to_end(&mut resp).ok()?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&resp[..split]).to_lowercase();
+    let body = &resp[split + 4..];
+    if !head.starts_with("http/1.") || !head.lines().next()?.contains(" 200") {
         return None;
     }
-
-    let cleaned = if head.to_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(body)
-    } else {
-        body.to_string()
-    };
-    let trimmed = cleaned.trim().to_string();
-    if trimmed.starts_with('{') { Some(trimmed) } else { None }
+    let body = if head.contains("transfer-encoding: chunked") { decode_chunked(body) } else { body.to_vec() };
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn decode_chunked(body: &str) -> String {
-    let mut out = String::new();
-    let mut rest = body;
-    loop {
-        let Some((len_line, after)) = rest.split_once("\r\n") else {
+/// Join an HTTP chunked body. Works on bytes: a chunk may end in the middle of a character.
+fn decode_chunked(mut rest: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size = String::from_utf8_lossy(&rest[..eol]);
+        let Ok(len) = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16) else {
             break;
         };
-        let len_hex = len_line.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(len_hex, 16) else {
-            break;
-        };
-        if len == 0 {
+        rest = &rest[eol + 2..];
+        if len == 0 || len > rest.len() {
+            out.extend_from_slice(&rest[..len.min(rest.len())]);
             break;
         }
-        if after.len() < len {
-            out.push_str(after);
-            break;
-        }
-        out.push_str(&after[..len]);
-        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+        out.extend_from_slice(&rest[..len]);
+        rest = rest[len..].strip_prefix(b"\r\n").unwrap_or(&rest[len..]);
     }
     out
 }
@@ -537,255 +551,235 @@ fn is_standalone_lhm_running() -> bool {
     })
 }
 
+/// The bundled sensor reader process.
+#[derive(Default)]
+struct Helper {
+    child: Option<(Child, thread::JoinHandle<()>)>,
+    started: Option<Instant>,
+    /// Set on exit so the supervisor cannot start another one afterwards.
+    shut_down: bool,
+}
+
+impl Helper {
+    fn stop(&mut self) {
+        if let Some((mut child, reader)) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Its last lines must not be published over data from another source afterwards.
+            let _ = reader.join();
+        }
+    }
+
+    /// Keep one working helper running: start it, and replace it if it died or went silent.
+    fn ensure_running(&mut self, shared: &Arc<SharedState>) {
+        let age = self.started.map(|t| t.elapsed());
+        if let Some((child, _)) = &mut self.child {
+            let exited = !matches!(child.try_wait(), Ok(None));
+            let silent = !shared.is_live() && age.is_some_and(|a| a > HELPER_SILENCE_LIMIT);
+            if !exited && !silent {
+                return;
+            }
+            self.stop();
+        }
+        if self.shut_down || age.is_some_and(|a| a < HELPER_RESTART_DELAY) {
+            return;
+        }
+        let Some(exe) = find_helper() else {
+            return;
+        };
+        self.started = Some(Instant::now());
+        self.child = spawn_helper(&exe, shared);
+    }
+}
+
+fn find_helper() -> Option<PathBuf> {
+    // Only places next to this executable: the helper runs with this app's admin rights, so it
+    // must never be picked up from the current directory.
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let bundled = Path::new("lhm_helper").join("bin_out").join("lhm_helper.exe");
+    let mut candidates = vec![exe_dir.join("lhm_helper.exe"), exe_dir.join(&bundled)];
+    // Development layout: <repo>/target/<profile>/pc-performance.exe
+    if let Some(target) = exe_dir.parent().filter(|p| p.ends_with("target")) {
+        candidates.extend(target.parent().map(|repo| repo.join(&bundled)));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn spawn_helper(exe: &Path, shared: &Arc<SharedState>) -> Option<(Child, thread::JoinHandle<()>)> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = Command::new(exe);
+    // The helper exits when its stdin closes, so it cannot outlive this app even after a crash.
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.current_dir(exe.parent()?);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let shared = Arc::clone(shared);
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            shared.parse_and_store_helper(line.trim());
+        }
+    });
+    Some((child, reader))
+}
+
+/// Pick the sensor source every second: a running LibreHardwareMonitor wins, because two programs
+/// reading the same chips disturb each other; otherwise the bundled helper is used.
+fn supervise(shared: Arc<SharedState>, helper: Arc<Mutex<Helper>>) {
+    // The helper needs admin rights to read most sensors.
+    let elevated = system_tools::is_elevated();
+    let mut standalone_running = false;
+    for tick in 0u64.. {
+        if helper.lock().shut_down {
+            return;
+        }
+        let web = fetch_lhm_web_json().filter(|body| shared.parse_and_store_lhm_web(body));
+        if let Some(body) = web {
+            let mut helper = helper.lock();
+            if helper.child.is_some() {
+                helper.stop();
+                shared.parse_and_store_lhm_web(&body);
+            }
+            standalone_running = true;
+        } else {
+            if tick % 5 == 0 {
+                standalone_running = is_standalone_lhm_running();
+            }
+            if standalone_running {
+                helper.lock().stop();
+                // One slow web answer must not blank the display.
+                if !shared.is_live() || shared.state.read().snapshot.source == SensorSource::Helper {
+                    shared.set_source_without_data(SensorSource::ExternalNoWeb);
+                }
+            } else {
+                let source = shared.state.read().snapshot.source;
+                if source == SensorSource::ExternalNoWeb {
+                    shared.set_source_without_data(SensorSource::None);
+                }
+                if elevated {
+                    helper.lock().ensure_running(&shared);
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 #[derive(Clone)]
 pub struct LhmClient {
     shared: Arc<SharedState>,
-    child: Arc<Mutex<Option<Child>>>,
+    helper: Arc<Mutex<Helper>>,
 }
 
 impl LhmClient {
-    fn exe_dir() -> Option<PathBuf> {
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    }
-
-    fn find_helper() -> Option<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(exe_dir) = Self::exe_dir() {
-            candidates.push(exe_dir.join("lhm_helper.exe"));
-            candidates.push(exe_dir.join("lhm_helper").join("bin_out").join("lhm_helper.exe"));
-            if let Some(parent) = exe_dir.parent() {
-                if let Some(grandparent) = parent.parent() {
-                    candidates.push(grandparent.join("lhm_helper").join("bin_out").join("lhm_helper.exe"));
-                }
-            }
-        }
-        candidates.push(PathBuf::from("lhm_helper.exe"));
-        candidates.push(PathBuf::from("lhm_helper/bin_out/lhm_helper.exe"));
-
-        for p in &candidates {
-            if p.exists() {
-                return Some(p.clone());
-            }
-        }
-        None
-    }
-
-    /// Get a PID-scoped temp data file path (in TEMP directory) to avoid multi-instance collisions.
-    #[cfg(windows)]
-    fn temp_file_path() -> PathBuf {
-        std::env::temp_dir().join(format!("pcperf_lhm_data_{}.json", std::process::id()))
-    }
-
-    /// Check if the current process has admin privileges
-    #[cfg(windows)]
-    fn is_elevated() -> bool {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-        unsafe {
-            let mut token = HANDLE::default();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
-                let mut elevation = TOKEN_ELEVATION::default();
-                let mut size = 0u32;
-                let elevation_size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
-                let ok = GetTokenInformation(
-                    token,
-                    TokenElevation,
-                    Some(&mut elevation as *mut _ as *mut _),
-                    elevation_size,
-                    &mut size,
-                ).is_ok();
-                let _ = windows::Win32::Foundation::CloseHandle(token);
-                if ok {
-                    return elevation.TokenIsElevated != 0;
-                }
-            }
-        }
-        false
-    }
-
-    /// Spawn lhm_helper.exe elevated using ShellExecuteW with "runas"
-    #[cfg(windows)]
-    fn spawn_elevated(exe_path: &PathBuf, data_file: &PathBuf) {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::core::PCWSTR;
-
-        let exe_str: Vec<u16> = exe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let args = format!("--file \"{}\"", data_file.display());
-        let args_wide: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-        let working_dir = exe_path.parent().unwrap_or(exe_path);
-        let wd_wide: Vec<u16> = working_dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-
-        unsafe {
-            let result = ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(exe_str.as_ptr()),
-                PCWSTR(args_wide.as_ptr()),
-                PCWSTR(wd_wide.as_ptr()),
-                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-            );
-            let result_int = result.0 as usize;
-            if result_int <= 32 {
-                eprintln!("[LhmClient] ShellExecuteW failed with code: {}", result_int);
-            }
-        }
-    }
-
-    /// Spawn lhm_helper normally (when already admin) using stdout pipe
-    fn spawn_normal(
-        exe_path: &PathBuf,
-        shared: &Arc<SharedState>,
-        child_slot: &Arc<Mutex<Option<Child>>>,
-    ) {
-        use std::process::{Command, Stdio};
-        use std::io::{BufRead, BufReader};
-        #[cfg(windows)]
-        use std::os::windows::process::CommandExt;
-
-        let working_dir = exe_path.parent().map(|p| p.to_path_buf());
-        let mut cmd = Command::new(exe_path);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Some(ref wd) = working_dir {
-            cmd.current_dir(wd);
-        }
-
-        match cmd.spawn() {
-            Ok(mut child) => {
-                if let Some(stderr) = child.stderr.take() {
-                    thread::spawn(move || {
-                        let reader = BufReader::new(stderr);
-                        for line in reader.lines().flatten() {
-                            eprintln!("[lhm_helper stderr] {}", line);
-                        }
-                    });
-                }
-                if let Some(stdout) = child.stdout.take() {
-                    let shared_clone = Arc::clone(shared);
-                    thread::spawn(move || {
-                        let reader = BufReader::new(stdout);
-                        for line in reader.lines().flatten() {
-                            shared_clone.parse_and_store_helper(line.trim());
-                        }
-                    });
-                }
-                *child_slot.lock() = Some(child);
-            }
-            Err(e) => {
-                eprintln!("[LhmClient] Failed to spawn lhm_helper: {}", e);
-            }
-        }
-    }
-
-    fn spawn_web_poller(shared: Arc<SharedState>, initial_body: Option<String>) {
-        if let Some(body) = initial_body {
-            shared.parse_and_store_lhm_web(&body);
-        }
-        thread::spawn(move || loop {
-            if let Some(body) = fetch_lhm_web_json() {
-                shared.parse_and_store_lhm_web(&body);
-            } else if is_standalone_lhm_running() {
-                shared.set_source(SensorSource::ExternalNoWeb);
-            }
-            thread::sleep(Duration::from_millis(1000));
-        });
-    }
-
     pub fn new() -> Self {
-        let shared = Arc::new(SharedState::new());
-        let child = Arc::new(Mutex::new(None));
-
-        // Prefer standalone LibreHardwareMonitor Remote Web Server if active (zero contention).
-        if let Some(body) = fetch_lhm_web_json() {
-            Self::spawn_web_poller(Arc::clone(&shared), Some(body));
-            return Self { shared, child };
-        }
-
-        // If standalone LibreHardwareMonitor.exe is running without Remote Web Server,
-        // do NOT spawn lhm_helper.exe (avoid WinRing0/SuperIO contention); watch port 8085 instead.
-        if is_standalone_lhm_running() {
-            shared.set_source(SensorSource::ExternalNoWeb);
-            Self::spawn_web_poller(Arc::clone(&shared), None);
-            return Self { shared, child };
-        }
-
-        if let Some(exe_path) = Self::find_helper() {
-            #[cfg(windows)]
-            {
-                if Self::is_elevated() {
-                    Self::spawn_normal(&exe_path, &shared, &child);
-                } else {
-                    let data_file = Self::temp_file_path();
-                    Self::spawn_elevated(&exe_path, &data_file);
-
-                    let shared_clone = Arc::clone(&shared);
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(2));
-                        loop {
-                            if let Ok(content) = std::fs::read_to_string(&data_file) {
-                                shared_clone.parse_and_store_helper(content.trim());
-                            }
-                            thread::sleep(Duration::from_millis(1000));
-                        }
-                    });
-                }
-            }
-
-            #[cfg(not(windows))]
-            {
-                Self::spawn_normal(&exe_path, &shared, &child);
-            }
-        }
-
-        Self { shared, child }
+        let client = Self { shared: Arc::default(), helper: Arc::default() };
+        let (shared, helper) = (Arc::clone(&client.shared), Arc::clone(&client.helper));
+        thread::spawn(move || supervise(shared, helper));
+        client
     }
 
-    /// Terminate the spawned helper process cleanly when the application exits.
+    /// Terminate the helper process cleanly when the application exits.
     pub fn shutdown(&self) {
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let mut helper = self.helper.lock();
+        helper.shut_down = true;
+        helper.stop();
     }
 
     pub fn get_cpu_temp(&self) -> Option<f64> {
-        let val = f64::from_bits(self.shared.cpu_temp_bits.load(Ordering::Relaxed));
-        if val > 0.0 { Some(val) } else { None }
+        self.shared.live_readings().cpu_temp
     }
 
     pub fn get_gpu_temp(&self) -> Option<f64> {
-        let val = f64::from_bits(self.shared.gpu_temp_bits.load(Ordering::Relaxed));
-        if val > 0.0 { Some(val) } else { None }
+        self.shared.live_readings().gpu_temp
     }
 
     pub fn get_cpu_load(&self) -> Option<f64> {
-        let val = f64::from_bits(self.shared.cpu_load_bits.load(Ordering::Relaxed));
-        if val > 0.0 { Some(val) } else { None }
+        self.shared.live_readings().cpu_load
     }
 
     pub fn get_cpu_power(&self) -> Option<f64> {
-        let val = f64::from_bits(self.shared.cpu_power_bits.load(Ordering::Relaxed));
-        if val > 0.0 { Some(val) } else { None }
+        self.shared.live_readings().cpu_power
     }
 
     pub fn get_cpu_clock(&self) -> Option<f64> {
-        let val = f64::from_bits(self.shared.cpu_clock_bits.load(Ordering::Relaxed));
-        if val > 0.0 { Some(val) } else { None }
+        self.shared.live_readings().cpu_clock
     }
 
-    pub fn get_disk_temp(&self) -> Option<f64> {
-        let val = f64::from_bits(self.shared.disk_temp_bits.load(Ordering::Relaxed));
-        if val > 0.0 { Some(val) } else { None }
-    }
-
+    /// Latest sensor lists; only the source is set while there is no current data.
     pub fn get_snapshot(&self) -> LhmSnapshot {
-        self.shared.snapshot.read().clone()
+        let state = self.shared.state.read();
+        match state.snapshot.source {
+            _ if state.is_live() => state.snapshot.clone(),
+            SensorSource::ExternalNoWeb => LhmSnapshot { source: SensorSource::ExternalNoWeb, ..Default::default() },
+            _ => LhmSnapshot::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sensor(name: &str, value: &str, kind: &str) -> Value {
+        json!({ "Text": name, "Value": value, "Type": kind, "Children": [] })
+    }
+
+    fn sample_tree() -> String {
+        json!({ "Text": "Sensor", "Children": [{ "Text": "PC", "ImageURL": "images_icon/computer.png", "Children": [
+            { "Text": "Xeon", "ImageURL": "images_icon/cpu.png", "Children": [
+                { "Text": "Temperatures", "ImageURL": "images_icon/temperature.png", "Children": [
+                    sensor("CPU Core #1", "36,0 °C", "Temperature"),
+                    sensor("CPU Core #1 Distance to TjMax", "60,0 °C", "Temperature")] }] },
+            { "Text": "SK hynix PC801", "ImageURL": "images_icon/hdd.png", "Children": [
+                { "Text": "Temperatures", "ImageURL": "images_icon/temperature.png", "Children": [
+                    sensor("Composite Temperature", "38,0 °C", "Temperature"),
+                    sensor("Warning Temperature", "84,0 °C", "Temperature"),
+                    sensor("Critical Temperature", "85,0 °C", "Temperature")] }] },
+        ] }] })
+        .to_string()
+    }
+
+    #[test]
+    fn limits_are_not_read_as_temperatures() {
+        let shared = SharedState::default();
+        assert!(!shared.parse_and_store_lhm_web("{}"), "not LibreHardwareMonitor");
+        assert!(!shared.is_live());
+        assert!(shared.parse_and_store_lhm_web(&sample_tree()));
+        assert_eq!(shared.state.read().snapshot.disks[0].temp, 38.0);
+        assert_eq!(shared.live_readings().cpu_temp, Some(36.0));
+    }
+
+    #[test]
+    fn old_readings_disappear() {
+        let client = LhmClient { shared: Arc::default(), helper: Arc::default() };
+        client.shared.parse_and_store_helper(r#"{"cpu_temp":50.0,"disks":[{"name":"d","temp":30.0}]}"#);
+        assert_eq!(client.get_cpu_temp(), Some(50.0));
+        assert_eq!(client.get_snapshot().disks.len(), 1);
+
+        client.shared.state.write().updated = Instant::now().checked_sub(MAX_READING_AGE);
+        assert_eq!(client.get_cpu_temp(), None);
+        assert_eq!(client.get_snapshot().source, SensorSource::None);
+        assert!(client.get_snapshot().disks.is_empty());
+    }
+
+    #[test]
+    fn chunk_border_inside_a_character() {
+        let text = "36 °C".as_bytes(); // "°" is two bytes; split between them
+        let mut body = b"4\r\n".to_vec();
+        body.extend_from_slice(&text[..4]);
+        body.extend_from_slice(b"\r\n2;x=y\r\n");
+        body.extend_from_slice(&text[4..]);
+        body.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked(&body), text);
+        assert_eq!(decode_chunked(b"ff\r\nabc"), b"abc");
     }
 }

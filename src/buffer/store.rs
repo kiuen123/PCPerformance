@@ -1,7 +1,7 @@
-/// MetricStore — the shared state between collector thread and UI thread.
-///
-/// Contains ring buffers for all tracked metrics and static system information.
-/// Shared via `Arc<RwLock<MetricStore>>` between the collector (writer) and UI (reader).
+//! MetricStore — the shared state between collector thread and UI thread.
+//!
+//! Contains ring buffers for all tracked metrics and static system information.
+//! Shared via `Arc<RwLock<MetricStore>>` between the collector (writer) and UI (reader).
 
 use super::RingBuffer;
 #[allow(unused_imports)]
@@ -22,7 +22,8 @@ pub struct MetricStore {
     pub cpu_per_core: Vec<RingBuffer<DataPoint>>,
     /// CPU frequency (MHz) over time.
     pub cpu_frequency: RingBuffer<DataPoint>,
-    /// CPU temperature (°C) over time.
+    /// CPU temperature (°C) over time. Empty while no live reading exists (show N/A);
+    /// the same rule applies to CPU power and to every GPU buffer.
     pub cpu_temp: RingBuffer<DataPoint>,
     /// CPU package power (Watts) over time.
     pub cpu_power: RingBuffer<DataPoint>,
@@ -80,14 +81,18 @@ pub struct MetricStore {
     pub disk_read_bps: RingBuffer<DataPoint>,
     /// Total disk write throughput (bytes/sec) over time.
     pub disk_write_bps: RingBuffer<DataPoint>,
-    /// Max storage SMART temperature (°C) from LHM helper.
-    pub disk_temp: Option<f64>,
-    /// Per-disk active time percentage over time.
-    pub disk_history: Vec<RingBuffer<DataPoint>>,
+    /// Per-disk active time percentage over time, keyed by mount point.
+    pub disk_history: std::collections::HashMap<String, RingBuffer<DataPoint>>,
 
     // ─── Processes ───
-    /// Current process list (snapshot, refreshed on demand).
-    pub processes: Vec<ProcessInfo>,
+    /// Current process list (snapshot, unsorted). Shared so the UI can hold it without copying.
+    pub processes: std::sync::Arc<Vec<ProcessInfo>>,
+    /// Top 5 processes by CPU, GPU and RAM, computed once per collection.
+    pub top_cpu: Vec<ProcessInfo>,
+    pub top_gpu: Vec<ProcessInfo>,
+    pub top_ram: Vec<ProcessInfo>,
+    /// Outcome of the last user-triggered process action that failed (empty when none).
+    pub process_action_error: String,
     /// Column to sort processes by.
     pub process_sort_column: ProcessSortColumn,
     /// Sort direction (ascending = true).
@@ -115,17 +120,17 @@ pub struct MetricStore {
     /// Selected UI theme mode
     pub theme: AppTheme,
     /// Selected network speed unit
-    /// Selected network speed unit
     pub network_unit: NetworkUnit,
     /// Sidebar collapsed state
     pub sidebar_collapsed: bool,
-    /// Dashboard chart sample window in seconds/samples (30, 60, 120, 300)
+    /// Dashboard chart window in seconds (30, 60, 120, 300)
     pub dashboard_window: usize,
 }
 
 /// Which tab is currently active in the UI.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ActiveTab {
+    #[default]
     Dashboard,
     Cpu,
     Memory,
@@ -137,12 +142,6 @@ pub enum ActiveTab {
     Sensors,
     Tools,
     Settings,
-}
-
-impl Default for ActiveTab {
-    fn default() -> Self {
-        Self::Dashboard
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -158,18 +157,13 @@ pub enum AppTheme {
 }
 
 /// Which column to sort the process list by.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ProcessSortColumn {
     Pid,
     Name,
+    #[default]
     Cpu,
     Memory,
-}
-
-impl Default for ProcessSortColumn {
-    fn default() -> Self {
-        Self::Cpu
-    }
 }
 
 impl MetricStore {
@@ -209,10 +203,13 @@ impl MetricStore {
             disk_percent: RingBuffer::new(BUFFER_CAPACITY),
             disk_read_bps: RingBuffer::new(BUFFER_CAPACITY),
             disk_write_bps: RingBuffer::new(BUFFER_CAPACITY),
-            disk_temp: None,
-            disk_history: Vec::new(),
+            disk_history: std::collections::HashMap::new(),
 
-            processes: Vec::new(),
+            processes: std::sync::Arc::new(Vec::new()),
+            top_cpu: Vec::new(),
+            top_gpu: Vec::new(),
+            top_ram: Vec::new(),
+            process_action_error: String::new(),
             process_sort_column: ProcessSortColumn::default(),
             process_sort_ascending: false,
             process_search: String::new(),

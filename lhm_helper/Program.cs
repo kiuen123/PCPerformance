@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -42,11 +41,11 @@ class VoltageSensorDto
 class GpuSensorDto
 {
     [JsonPropertyName("name")] public string Name { get; set; } = "";
-    [JsonPropertyName("load")] public double Load { get; set; }
+    [JsonPropertyName("load")] public double? Load { get; set; }
     [JsonPropertyName("temp")] public double Temp { get; set; }
     [JsonPropertyName("power")] public double Power { get; set; }
     [JsonPropertyName("clock")] public double Clock { get; set; }
-    [JsonPropertyName("fan_pct")] public double FanPct { get; set; }
+    [JsonPropertyName("fan_pct")] public double? FanPct { get; set; }
     [JsonPropertyName("fan_rpm")] public double FanRpm { get; set; }
 }
 
@@ -74,7 +73,6 @@ class TelemetryDto
     [JsonPropertyName("cpu_load")] public double CpuLoad { get; set; }
     [JsonPropertyName("cpu_power")] public double CpuPower { get; set; }
     [JsonPropertyName("cpu_clock")] public double CpuClock { get; set; }
-    [JsonPropertyName("disk_temp")] public double DiskTemp { get; set; }
     [JsonPropertyName("memory_temp")] public double MemoryTemp { get; set; }
     [JsonPropertyName("fans")] public List<FanSensorDto> Fans { get; set; } = new();
     [JsonPropertyName("voltages")] public List<VoltageSensorDto> Voltages { get; set; } = new();
@@ -88,19 +86,19 @@ class Program
     static double Round1(double v) => double.IsFinite(v) ? Math.Round(v, 1) : 0.0;
     static double Round3(double v) => double.IsFinite(v) ? Math.Round(v, 3) : 0.0;
 
-    static void Main(string[] args)
-    {
-        string mode = "stdout";
-        string? filePath = null;
+    // Drives and memory modules also list their limits (e.g. "Critical Temperature") as temperatures.
+    static bool IsTempLimit(string nameLower) =>
+        nameLower.Contains("warning") || nameLower.Contains("critical") || nameLower.Contains("limit") ||
+        nameLower.Contains("threshold") || nameLower.Contains("distance");
 
-        for (int i = 0; i < args.Length; i++)
+    static void Main()
+    {
+        // stdin is a pipe held by the main app. It closes when that app ends, even by a crash.
+        new Thread(() =>
         {
-            if (args[i] == "--file" && i + 1 < args.Length)
-            {
-                mode = "file";
-                filePath = args[i + 1];
-            }
-        }
+            while (Console.In.Read() != -1) { }
+            Environment.Exit(0);
+        }) { IsBackground = true }.Start();
 
         var computer = new Computer
         {
@@ -137,17 +135,8 @@ class Program
                 var dto = ReadMetrics(computer);
                 string json = JsonSerializer.Serialize(dto, jsonOptions);
 
-                if (mode == "file" && filePath != null)
-                {
-                    string tmpPath = filePath + ".tmp";
-                    File.WriteAllText(tmpPath, json);
-                    File.Move(tmpPath, filePath, overwrite: true);
-                }
-                else
-                {
-                    Console.WriteLine(json);
-                    Console.Out.Flush();
-                }
+                Console.WriteLine(json);
+                Console.Out.Flush();
             }
             catch (Exception ex)
             {
@@ -217,7 +206,7 @@ class Program
                     double val = sensor.Value.Value;
                     if (!double.IsFinite(val)) continue;
 
-                    if (sensor.SensorType == SensorType.Temperature && val > 0)
+                    if (sensor.SensorType == SensorType.Temperature && val > 0 && !IsTempLimit(nameLower))
                     {
                         if (nameLower.Contains("package"))
                             packageTemp = val;
@@ -298,6 +287,10 @@ class Program
                     {
                         gpuDto.Load = Round1(val);
                     }
+                    else if (sensor.SensorType == SensorType.Load && nameLower == "d3d 3d" && val >= 0)
+                    {
+                        gpuDto.Load ??= Round1(val); // integrated GPUs only report Direct3D engines
+                    }
                     else if (sensor.SensorType == SensorType.Power && val > 0)
                     {
                         if (gpuDto.Power == 0.0 || nameLower.Contains("package") || nameLower.Contains("total") || nameLower.Contains("core"))
@@ -332,10 +325,9 @@ class Program
                     if (!double.IsFinite(val)) continue;
                     string nameLower = sensor.Name.ToLower(CultureInfo.InvariantCulture);
 
-                    if (sensor.SensorType == SensorType.Temperature && val > 0)
+                    if (sensor.SensorType == SensorType.Temperature && val > 0 && !IsTempLimit(nameLower))
                     {
                         if (val > diskDto.Temp) diskDto.Temp = Round1(val);
-                        if (val > dto.DiskTemp) dto.DiskTemp = Round1(val);
                     }
                     else if (sensor.SensorType == SensorType.Level && (nameLower.Contains("life") || nameLower.Contains("health")))
                     {
@@ -358,7 +350,7 @@ class Program
                     if (sensor.SensorType == SensorType.Temperature && sensor.Value.HasValue && sensor.Value.Value > 0)
                     {
                         double val = sensor.Value.Value;
-                        if (double.IsFinite(val) && val > dto.MemoryTemp)
+                        if (double.IsFinite(val) && val > dto.MemoryTemp && !IsTempLimit(sensor.Name.ToLowerInvariant()))
                             dto.MemoryTemp = Round1(val);
                     }
                 }

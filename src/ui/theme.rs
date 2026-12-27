@@ -35,7 +35,6 @@ pub const COLOR_ACCENT_SOFT: Color32 = Color32::from_rgb(96, 165, 250);   // Sha
 pub const COLOR_GOOD: Color32 = COLOR_ACCENT_SOFT;
 
 // ─── Dynamic Theme Helpers ───────────────────────────────────────────────────
-#[allow(dead_code)]
 pub fn bg(ctx: &Context) -> Color32 {
     if ctx.style().visuals.dark_mode { COLOR_BG } else { LIGHT_BG }
 }

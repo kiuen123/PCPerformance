@@ -1,5 +1,4 @@
 use eframe::egui::{self, Color32, CornerRadius, Frame, Pos2, RichText, Shape, Stroke, Ui, Vec2};
-use egui_plot::{Line, Plot, PlotPoints};
 
 use crate::buffer::RingBuffer;
 use crate::ui::theme;
@@ -19,10 +18,59 @@ pub fn card<R>(ui: &mut Ui, ctx: &egui::Context, add_contents: impl FnOnce(&mut 
         .inner
 }
 
+/// Paint a filled line of `data` across the full width of `rect`, scaled to `(min, max)`.
+fn paint_area(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    data: &[DataPoint],
+    (min_val, max_val): (f64, f64),
+    color: Color32,
+    fill_alpha: u8,
+    line_width: f32,
+) {
+    let len = data.len();
+    if len < 2 {
+        return;
+    }
+    let range = if max_val > min_val { max_val - min_val } else { 1.0 };
+    let pts: Vec<Pos2> = data
+        .iter()
+        .enumerate()
+        .map(|(i, dp)| {
+            let v = if dp.value.is_finite() { dp.value } else { min_val };
+            let x = rect.left() + (i as f32 / (len - 1) as f32) * rect.width();
+            let norm = ((v.clamp(min_val, max_val) - min_val) / range) as f32;
+            Pos2::new(x, rect.bottom() - norm * rect.height())
+        })
+        .collect();
+
+    // Clip strictly inside the chart rect so miter joins or AA feathers never bleed outside
+    let chart_painter = painter.with_clip_rect(rect);
+
+    // Subtle translucent area fill under curve (skip zero-area quads to avoid degenerate AA spikes)
+    let fill_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
+    let bottom = rect.bottom();
+    for pair in pts.windows(2) {
+        if (bottom - pair[0].y) >= 0.5 || (bottom - pair[1].y) >= 0.5 {
+            chart_painter.add(Shape::convex_polygon(
+                vec![pair[0], pair[1], Pos2::new(pair[1].x, bottom), Pos2::new(pair[0].x, bottom)],
+                fill_col,
+                Stroke::NONE,
+            ));
+        }
+    }
+
+    // Crisp top curve (individual segments avoid extreme miter spikes on sharp peaks)
+    let stroke = Stroke::new(line_width, color);
+    for pair in pts.windows(2) {
+        chart_painter.line_segment([pair[0], pair[1]], stroke);
+    }
+}
+
 /// Filled area sparkline inspired by Windows 11 Task Manager / Argus.
 pub fn area_sparkline(
     ui: &mut Ui,
-    data: &[&DataPoint],
+    data: &[DataPoint],
     color: Color32,
     size: Vec2,
     y_bounds: Option<(f64, f64)>,
@@ -58,67 +106,27 @@ pub fn area_sparkline(
         return;
     }
 
-    let (min_val, max_val, val_range) = if let Some((min, max)) = y_bounds {
-        (min, max, if max > min { max - min } else { 1.0 })
-    } else {
+    let bounds = y_bounds.unwrap_or_else(|| {
         let mut min_v = 0.0_f64;
         let mut max_v = f64::MIN;
         for dp in data {
             if dp.value < min_v { min_v = dp.value; }
             if dp.value > max_v { max_v = dp.value; }
         }
-        let max_v = (max_v * 1.15).max(1.0);
-        (min_v, max_v, max_v - min_v)
-    };
-
-    let len = data.len();
-    let pts: Vec<Pos2> = data
-        .iter()
-        .enumerate()
-        .map(|(i, dp)| {
-            let v = if dp.value.is_finite() { dp.value } else { min_val };
-            let x = rect.left() + (i as f32 / (len - 1) as f32) * rect.width();
-            let norm = ((v.clamp(min_val, max_val) - min_val) / val_range) as f32;
-            let y = rect.bottom() - norm * rect.height();
-            Pos2::new(x, y)
-        })
-        .collect();
-
-    // Clip strictly inside the chart rect so miter joins or AA feathers never bleed outside
-    let chart_painter = painter.with_clip_rect(rect);
-
-    // Subtle translucent area fill under curve (skip zero-area quads to avoid degenerate AA spikes)
-    let fill_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if ctx.style().visuals.dark_mode { 58 } else { 44 });
-    let bottom = rect.bottom();
-    for pair in pts.windows(2) {
-        let p0 = pair[0];
-        let p1 = pair[1];
-        if (bottom - p0.y) >= 0.5 || (bottom - p1.y) >= 0.5 {
-            chart_painter.add(Shape::convex_polygon(
-                vec![p0, p1, Pos2::new(p1.x, bottom), Pos2::new(p0.x, bottom)],
-                fill_col,
-                Stroke::NONE,
-            ));
-        }
-    }
-
-    // Crisp top curve (individual segments avoid extreme miter spikes on sharp peaks)
-    let stroke = Stroke::new(1.8_f32, color);
-    for pair in pts.windows(2) {
-        chart_painter.line_segment([pair[0], pair[1]], stroke);
-    }
+        (min_v, (max_v * 1.15).max(1.0))
+    });
+    let fill_alpha = if ctx.style().visuals.dark_mode { 58 } else { 44 };
+    paint_area(painter, rect, data, bounds, color, fill_alpha, 1.8);
 }
 
 /// Filled area sparkline with optional Y-axis min/mid/max labels (RustWTM style).
 pub fn labeled_area_chart(
     ui: &mut Ui,
-    data: &[&DataPoint],
+    data: &[DataPoint],
     color: Color32,
     size: Vec2,
     y_bounds: Option<(f64, f64)>,
-    top_label: &str,
-    mid_label: &str,
-    bottom_label: &str,
+    [top_label, mid_label, bottom_label]: [&str; 3],
 ) {
     let ctx = ui.ctx().clone();
     let label_w = 40.0_f32;
@@ -150,14 +158,12 @@ pub fn labeled_area_chart(
 /// Dual-series line chart merging RX and TX on the same plot with distinct colors.
 pub fn dual_line_chart(
     ui: &mut Ui,
-    series_a: &[&DataPoint],
+    series_a: &[DataPoint],
     color_a: Color32,
-    series_b: &[&DataPoint],
+    series_b: &[DataPoint],
     color_b: Color32,
     size: Vec2,
-    top_label: &str,
-    mid_label: &str,
-    bottom_label: &str,
+    [top_label, mid_label, bottom_label]: [&str; 3],
 ) {
     let ctx = ui.ctx().clone();
     let label_w = 54.0_f32;
@@ -212,41 +218,8 @@ pub fn dual_line_chart(
             painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], gs);
         }
 
-        let chart_painter = painter.with_clip_rect(rect);
-        let draw_series = |data: &[&DataPoint], col: Color32, fill_alpha: u8| {
-            if data.len() < 2 {
-                return;
-            }
-            let len = data.len();
-            let pts: Vec<Pos2> = data
-                .iter()
-                .enumerate()
-                .map(|(i, dp)| {
-                    let v = if dp.value.is_finite() { dp.value } else { 0.0 };
-                    let x = rect.left() + (i as f32 / (len - 1) as f32) * rect.width();
-                    let norm = (v.clamp(0.0, max_val) / max_val) as f32;
-                    Pos2::new(x, rect.bottom() - norm * rect.height())
-                })
-                .collect();
-            let fill_col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), fill_alpha);
-            let bottom = rect.bottom();
-            for pair in pts.windows(2) {
-                if (bottom - pair[0].y) >= 0.5 || (bottom - pair[1].y) >= 0.5 {
-                    chart_painter.add(Shape::convex_polygon(
-                        vec![pair[0], pair[1], Pos2::new(pair[1].x, bottom), Pos2::new(pair[0].x, bottom)],
-                        fill_col,
-                        Stroke::NONE,
-                    ));
-                }
-            }
-            let stroke = Stroke::new(1.8_f32, col);
-            for pair in pts.windows(2) {
-                chart_painter.line_segment([pair[0], pair[1]], stroke);
-            }
-        };
-
-        draw_series(series_a, color_a, 34);
-        draw_series(series_b, color_b, 26);
+        paint_area(painter, rect, series_a, (0.0, max_val), color_a, 34, 1.8);
+        paint_area(painter, rect, series_b, (0.0, max_val), color_b, 26, 1.8);
     });
 }
 
@@ -292,48 +265,9 @@ pub fn paint_mini_area_in_rect(
     y_bounds: Option<(f64, f64)>,
 ) {
     painter.rect_filled(rect, CornerRadius::same(4), track);
-    let data = buf.to_vec();
-    let start = data.len().saturating_sub(36);
-    let slice = &data[start..];
-    if slice.len() < 2 {
-        return;
-    }
-
-    let (min_val, max_val, range) = if let Some((lo, hi)) = y_bounds {
-        (lo, hi, (hi - lo).max(1.0))
-    } else {
-        let max_v = slice.iter().map(|d| d.value).fold(1.0_f64, f64::max) * 1.15;
-        (0.0, max_v, max_v)
-    };
-
-    let len = slice.len();
-    let pts: Vec<Pos2> = slice
-        .iter()
-        .enumerate()
-        .map(|(i, dp)| {
-            let v = if dp.value.is_finite() { dp.value } else { min_val };
-            let x = rect.left() + (i as f32 / (len - 1) as f32) * rect.width();
-            let norm = ((v.clamp(min_val, max_val) - min_val) / range) as f32;
-            Pos2::new(x, rect.bottom() - norm * rect.height())
-        })
-        .collect();
-
-    let chart_painter = painter.with_clip_rect(rect);
-    let fill_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 48);
-    let bottom = rect.bottom();
-    for pair in pts.windows(2) {
-        if (bottom - pair[0].y) >= 0.5 || (bottom - pair[1].y) >= 0.5 {
-            chart_painter.add(Shape::convex_polygon(
-                vec![pair[0], pair[1], Pos2::new(pair[1].x, bottom), Pos2::new(pair[0].x, bottom)],
-                fill_col,
-                Stroke::NONE,
-            ));
-        }
-    }
-    let stroke = Stroke::new(1.3_f32, color);
-    for pair in pts.windows(2) {
-        chart_painter.line_segment([pair[0], pair[1]], stroke);
-    }
+    let data = buf.window(36.0);
+    let bounds = y_bounds.unwrap_or_else(|| (0.0, data.iter().map(|d| d.value).fold(1.0_f64, f64::max) * 1.15));
+    paint_area(painter, rect, &data, bounds, color, 48, 1.3);
 }
 
 /// Flat, non-animated horizontal bar painted strictly within `ui.available_width()`.
@@ -354,62 +288,6 @@ pub fn flat_bar(ui: &mut Ui, ctx: &egui::Context, percent: f64, color: Color32, 
     if frac > 0.005 {
         let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
         painter.rect_filled(fill_rect, CornerRadius::same(2), color);
-    }
-}
-
-/// Minimal radial arc gauge (full 360-degree track starting at 12 o'clock).
-#[allow(dead_code)]
-pub fn ring_gauge(ui: &mut Ui, percent: f64, color: Color32, diameter: f32, center_text: &str) {
-    let ctx = ui.ctx().clone();
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), egui::Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let painter = ui.painter();
-    let center = rect.center();
-    let stroke_w = (diameter * 0.11).clamp(4.5, 9.0);
-    let radius = (diameter - stroke_w) * 0.44;
-    let track = if ctx.style().visuals.dark_mode {
-        Color32::from_rgb(52, 56, 65)
-    } else {
-        Color32::from_rgb(224, 228, 235)
-    };
-
-    let segments = 56;
-    let start_angle = -std::f32::consts::FRAC_PI_2; // 12 o'clock
-    let sweep = std::f32::consts::TAU;
-
-    let arc_pts = |frac: f32| -> Vec<Pos2> {
-        let count = ((segments as f32 * frac).ceil() as usize).max(2);
-        (0..=count)
-            .map(|i| {
-                let a = start_angle + sweep * frac * (i as f32 / count as f32);
-                Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
-            })
-            .collect()
-    };
-
-    // Full closed track ring
-    painter.add(Shape::closed_line(arc_pts(1.0), Stroke::new(stroke_w, track)));
-    // Value arc
-    let frac = (percent / 100.0).clamp(0.0, 1.0) as f32;
-    if frac > 0.01 {
-        painter.add(Shape::line(arc_pts(frac), Stroke::new(stroke_w, color)));
-    }
-
-    // Center bold value (only if non-empty)
-    if !center_text.is_empty() {
-        let galley = painter.layout_no_wrap(
-            center_text.to_string(),
-            egui::FontId::proportional(theme::TYPE_TITLE),
-            theme::text_primary(&ctx),
-        );
-        painter.galley(
-            Pos2::new(center.x - galley.size().x / 2.0, center.y - galley.size().y / 2.0),
-            galley,
-            theme::text_primary(&ctx),
-        );
     }
 }
 
@@ -459,85 +337,5 @@ pub fn hero_header(ui: &mut Ui, ctx: &egui::Context, title: &str, subtitle: &str
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(kpi).color(theme::COLOR_ACCENT).size(theme::TYPE_KPI).strong());
         });
-    });
-}
-
-/// Real-time filled area chart using egui_plot (kept for optional detail views).
-#[allow(dead_code)]
-pub fn metric_chart(
-    ui: &mut Ui,
-    id: &str,
-    data: &RingBuffer<DataPoint>,
-    color: Color32,
-    y_range: (f64, f64),
-    height: f32,
-) {
-    let points: PlotPoints = data.iter_ordered().map(|dp| [dp.time, dp.value]).collect();
-    let line = Line::new(points)
-        .color(color)
-        .width(2.0_f32)
-        .fill(y_range.0 as f32);
-
-    let mut plot = Plot::new(id)
-        .height(height)
-        .show_axes([false, true])
-        .show_grid([true, true])
-        .allow_zoom(false)
-        .allow_drag(false)
-        .allow_scroll(false);
-
-    if let Some(last) = data.last() {
-        let x_max = last.time;
-        let x_min = (x_max - 300.0).max(0.0);
-        plot = plot.include_x(x_min).include_x(x_max);
-    }
-
-    plot = plot.include_y(y_range.0).include_y(y_range.1);
-    plot.show(ui, |plot_ui| {
-        plot_ui.line(line);
-    });
-}
-
-/// Real-time multi-line filled area chart widget.
-#[allow(dead_code)]
-pub fn multi_line_chart(
-    ui: &mut Ui,
-    id: &str,
-    lines: &[(&str, &RingBuffer<DataPoint>, Color32)],
-    y_range: (f64, f64),
-    height: f32,
-) {
-    let mut plot = Plot::new(id)
-        .height(height)
-        .show_axes([false, true])
-        .show_grid([true, true])
-        .allow_zoom(false)
-        .allow_drag(false)
-        .allow_scroll(false);
-
-    let mut max_time = 0.0;
-    for (_, buf, _) in lines {
-        if let Some(last) = buf.last() {
-            if last.time > max_time {
-                max_time = last.time;
-            }
-        }
-    }
-    if max_time > 0.0 {
-        let x_min = (max_time - 300.0).max(0.0);
-        plot = plot.include_x(x_min).include_x(max_time);
-    }
-
-    plot = plot.include_y(y_range.0).include_y(y_range.1);
-    plot.show(ui, |plot_ui| {
-        for (label, buf, color) in lines {
-            let points: PlotPoints = buf.iter_ordered().map(|dp| [dp.time, dp.value]).collect();
-            let line = Line::new(points)
-                .color(*color)
-                .width(2.0_f32)
-                .fill(y_range.0 as f32)
-                .name(label);
-            plot_ui.line(line);
-        }
     });
 }

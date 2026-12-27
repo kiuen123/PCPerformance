@@ -1,11 +1,6 @@
 pub mod history;
 pub mod store;
 
-/// Generic fixed-capacity ring buffer for time-series data.
-///
-/// When the buffer reaches capacity, new items overwrite the oldest entries.
-/// Provides ordered iteration from oldest to newest.
-
 /// A fixed-capacity circular buffer that overwrites oldest entries when full.
 #[derive(Clone)]
 pub struct RingBuffer<T> {
@@ -69,12 +64,6 @@ impl<T: Clone> RingBuffer<T> {
         })
     }
 
-    /// Return items as a Vec of (index, &T) in chronological order.
-    /// Useful for chart rendering where you need sequential indices.
-    pub fn to_vec(&self) -> Vec<&T> {
-        self.iter_ordered().collect()
-    }
-
     /// Current number of items in the buffer.
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
@@ -94,7 +83,6 @@ impl<T: Clone> RingBuffer<T> {
     }
 
     /// Clear all items from the buffer.
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         for slot in self.data.iter_mut() {
             *slot = None;
@@ -104,9 +92,33 @@ impl<T: Clone> RingBuffer<T> {
     }
 }
 
+impl RingBuffer<crate::utils::DataPoint> {
+    /// Points from the last `secs` seconds, oldest first.
+    /// Metrics are sampled at different rates, so windows must be cut by time, not by sample count.
+    pub fn window(&self, secs: f64) -> Vec<crate::utils::DataPoint> {
+        let Some(last) = self.last() else {
+            return Vec::new();
+        };
+        let start = last.time - secs;
+        self.iter_ordered().filter(|p| p.time >= start).cloned().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::DataPoint;
+
+    #[test]
+    fn test_window_is_cut_by_time() {
+        let mut buf = RingBuffer::new(10);
+        assert!(buf.window(60.0).is_empty());
+        for i in 0..10 {
+            buf.push(DataPoint::new(i as f64 * 3.0, i as f64)); // one sample every 3s
+        }
+        let times: Vec<f64> = buf.window(6.0).iter().map(|p| p.time).collect();
+        assert_eq!(times, vec![21.0, 24.0, 27.0]);
+    }
 
     #[test]
     fn test_push_and_last() {

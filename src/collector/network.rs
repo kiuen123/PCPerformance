@@ -5,9 +5,6 @@ use sysinfo::Networks;
 /// Network throughput collector.
 pub struct NetworkCollector {
     networks: Networks,
-    prev_rx: u64,
-    prev_tx: u64,
-    initialized: bool,
 }
 
 impl NetworkCollector {
@@ -15,75 +12,78 @@ impl NetworkCollector {
     pub fn new() -> Self {
         Self {
             networks: Networks::new(),
-            prev_rx: 0,
-            prev_tx: 0,
-            initialized: false,
         }
     }
 
-    /// Collect network interface traffic and calculate overall throughput.
-    pub fn collect(&mut self, store: &mut MetricStore, time: f64, delta_secs: f64) {
+    /// Read per-interface traffic since the previous call.
+    ///
+    /// `received()/transmitted()` are 0 for an interface sysinfo sees for the first time (or again
+    /// after it disappeared), so (re)connecting an adapter never shows up as traffic.
+    pub fn sample(&mut self, delta_secs: f64) -> Vec<NetworkInterfaceInfo> {
         self.networks.refresh(true);
-        
-        let mut total_rx: u64 = 0;
-        let mut total_tx: u64 = 0;
-        let mut interfaces = Vec::new();
-        
-        for (name, interface) in self.networks.iter() {
-            total_rx += interface.total_received();
-            total_tx += interface.total_transmitted();
-            
-            // Per-interface stats (convert delta bytes over polling interval to bytes/sec)
-            let (rx_bps, tx_bps) = if self.initialized && delta_secs > 0.0 {
-                (
-                    interface.received() as f64 / delta_secs,
-                    interface.transmitted() as f64 / delta_secs,
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            interfaces.push(NetworkInterfaceInfo {
+
+        let rate = |bytes: u64| if delta_secs > 0.0 { bytes as f64 / delta_secs } else { 0.0 };
+        self.networks
+            .iter()
+            .map(|(name, interface)| NetworkInterfaceInfo {
                 name: name.clone(),
-                rx_bytes_per_sec: rx_bps,
-                tx_bytes_per_sec: tx_bps,
+                rx_bytes_per_sec: rate(interface.received()),
+                tx_bytes_per_sec: rate(interface.transmitted()),
                 total_rx_bytes: interface.total_received(),
                 total_tx_bytes: interface.total_transmitted(),
-            });
+            })
+            .collect()
+    }
+}
 
-            // Record per-interface RX/TX history buffers
-            let entry = store
-                .net_if_history
-                .entry(name.clone())
-                .or_insert_with(|| {
-                    (
-                        crate::buffer::RingBuffer::new(crate::buffer::store::BUFFER_CAPACITY),
-                        crate::buffer::RingBuffer::new(crate::buffer::store::BUFFER_CAPACITY),
-                    )
-                });
-            entry.0.push(DataPoint::new(time, rx_bps));
-            entry.1.push(DataPoint::new(time, tx_bps));
+/// Record interface rates and their sum as the overall throughput.
+pub fn store_network(store: &mut MetricStore, interfaces: Vec<NetworkInterfaceInfo>, time: f64) {
+    for interface in &interfaces {
+        let entry = store
+            .net_if_history
+            .entry(interface.name.clone())
+            .or_insert_with(|| {
+                (
+                    crate::buffer::RingBuffer::new(crate::buffer::store::BUFFER_CAPACITY),
+                    crate::buffer::RingBuffer::new(crate::buffer::store::BUFFER_CAPACITY),
+                )
+            });
+        entry.0.push(DataPoint::new(time, interface.rx_bytes_per_sec));
+        entry.1.push(DataPoint::new(time, interface.tx_bytes_per_sec));
+    }
+
+    let rx_rate = interfaces.iter().map(|i| i.rx_bytes_per_sec).sum();
+    let tx_rate = interfaces.iter().map(|i| i.tx_bytes_per_sec).sum();
+    store.net_rx.push(DataPoint::new(time, rx_rate));
+    store.net_tx.push(DataPoint::new(time, tx_rate));
+    store.network_interfaces = interfaces;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interface(name: &str, rx: f64, total_rx: u64) -> NetworkInterfaceInfo {
+        NetworkInterfaceInfo {
+            name: name.to_string(),
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: rx / 2.0,
+            total_rx_bytes: total_rx,
+            total_tx_bytes: 0,
         }
-        
-        if self.initialized && delta_secs > 0.0 {
-            // Overall RX/TX throughput per second
-            let rx_diff = total_rx.saturating_sub(self.prev_rx) as f64;
-            let tx_diff = total_tx.saturating_sub(self.prev_tx) as f64;
-            
-            let rx_rate = rx_diff / delta_secs;
-            let tx_rate = tx_diff / delta_secs;
-            
-            store.net_rx.push(DataPoint::new(time, rx_rate));
-            store.net_tx.push(DataPoint::new(time, tx_rate));
-        } else {
-            // First run, push 0
-            store.net_rx.push(DataPoint::new(time, 0.0));
-            store.net_tx.push(DataPoint::new(time, 0.0));
-        }
-        
-        self.prev_rx = total_rx;
-        self.prev_tx = total_tx;
-        self.initialized = true;
-        
-        store.network_interfaces = interfaces;
+    }
+
+    #[test]
+    fn test_reconnected_interface_adds_no_spike() {
+        let mut store = MetricStore::new();
+        store_network(&mut store, vec![interface("Ethernet", 100.0, 1_000)], 0.0);
+        // VPN appears with a large cumulative total but no traffic in this interval
+        store_network(
+            &mut store,
+            vec![interface("Ethernet", 100.0, 1_200), interface("VPN", 0.0, 9_000_000)],
+            2.0,
+        );
+        assert_eq!(store.net_rx.last().unwrap().value, 100.0);
+        assert_eq!(store.net_tx.last().unwrap().value, 50.0);
     }
 }

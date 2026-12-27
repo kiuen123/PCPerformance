@@ -1,4 +1,4 @@
-/// Task Manager / Argus inspired navigation rail with live embedded sparklines.
+//! Task Manager / Argus inspired navigation rail with live embedded sparklines.
 
 use std::sync::Arc;
 use eframe::egui::{self, CornerRadius, Pos2, Rect, Vec2};
@@ -30,19 +30,31 @@ pub fn render_sidebar(ui: &mut egui::Ui, store: &Arc<RwLock<MetricStore>>) {
         os_name,
     ) = {
         let r = store.read();
+        let collapsed = r.sidebar_collapsed;
+        let (cpu_buf, ram_buf, gpu_buf, disk_buf, net_buf) = if collapsed {
+            (None, None, None, None, None)
+        } else {
+            (
+                Some(r.cpu_total.clone()),
+                Some(r.ram_percent.clone()),
+                r.gpu_usage.first().cloned(),
+                Some(r.disk_percent.clone()),
+                Some(r.net_rx.clone()),
+            )
+        };
         (
             r.active_tab,
             r.language,
-            r.sidebar_collapsed,
-            r.cpu_total.clone(),
+            collapsed,
+            cpu_buf,
             r.cpu_total.last().map(|d| d.value).unwrap_or(0.0),
-            r.ram_percent.clone(),
+            ram_buf,
             r.ram_percent.last().map(|d| d.value).unwrap_or(0.0),
-            r.gpu_usage.first().cloned(),
-            r.gpu_usage.first().and_then(|b| b.last().map(|d| d.value)).unwrap_or(0.0),
-            r.disk_percent.clone(),
-            r.disk_percent.last().map(|d| d.value).unwrap_or(0.0),
-            r.net_rx.clone(),
+            gpu_buf,
+            r.gpu_usage.first().and_then(|b| b.last()).map(|d| d.value),
+            disk_buf,
+            r.disk_percent.last().map(|d| d.value),
+            net_buf,
             r.net_rx.last().map(|d| d.value).unwrap_or(0.0),
             r.network_unit,
             r.system_info.hostname.clone(),
@@ -120,23 +132,45 @@ pub fn render_sidebar(ui: &mut egui::Ui, store: &Arc<RwLock<MetricStore>>) {
         ui.add_space(6.0);
 
         // Live sparkline performance items (Windows 11 Task Manager style)
-        if render_spark_nav(ui, &ctx, "CP", tr(lang, "cpu"), &format!("{:.0}%", cpu_pct), theme::color_for_percent(cpu_pct), &cpu_buf, Some((0.0, 100.0)), theme::COLOR_ACCENT, active_tab == ActiveTab::Cpu, collapsed) {
+        if let Some(ref cb) = cpu_buf {
+            if render_spark_nav(ui, &ctx, "CP", tr(lang, "cpu"), &format!("{:.0}%", cpu_pct), theme::color_for_percent(cpu_pct), cb, Some((0.0, 100.0)), theme::COLOR_ACCENT, active_tab == ActiveTab::Cpu, collapsed) {
+                store.write().active_tab = ActiveTab::Cpu;
+            }
+        } else if render_text_nav(ui, &ctx, "CP", tr(lang, "cpu"), active_tab == ActiveTab::Cpu, collapsed) {
             store.write().active_tab = ActiveTab::Cpu;
         }
-        if render_spark_nav(ui, &ctx, "RM", tr(lang, "memory"), &format!("{:.0}%", ram_pct), theme::color_for_percent(ram_pct), &ram_buf, Some((0.0, 100.0)), theme::COLOR_ACCENT_VIOLET, active_tab == ActiveTab::Memory, collapsed) {
+        if let Some(ref rb) = ram_buf {
+            if render_spark_nav(ui, &ctx, "RM", tr(lang, "memory"), &format!("{:.0}%", ram_pct), theme::color_for_percent(ram_pct), rb, Some((0.0, 100.0)), theme::COLOR_ACCENT_VIOLET, active_tab == ActiveTab::Memory, collapsed) {
+                store.write().active_tab = ActiveTab::Memory;
+            }
+        } else if render_text_nav(ui, &ctx, "RM", tr(lang, "memory"), active_tab == ActiveTab::Memory, collapsed) {
             store.write().active_tab = ActiveTab::Memory;
         }
+        let percent_or_na = |pct: Option<f64>| match pct {
+            Some(v) => (format!("{:.0}%", v), theme::color_for_percent(v)),
+            None => ("N/A".to_string(), theme::text_secondary(&ctx)),
+        };
         if let Some(ref gb) = gpu_buf {
-            if render_spark_nav(ui, &ctx, "GP", tr(lang, "gpu"), &format!("{:.0}%", gpu_pct), theme::color_for_percent(gpu_pct), gb, Some((0.0, 100.0)), theme::COLOR_ACCENT, active_tab == ActiveTab::Gpu, collapsed) {
+            let (gpu_text, gpu_col) = percent_or_na(gpu_pct);
+            if render_spark_nav(ui, &ctx, "GP", tr(lang, "gpu"), &gpu_text, gpu_col, gb, Some((0.0, 100.0)), theme::COLOR_ACCENT, active_tab == ActiveTab::Gpu, collapsed) {
                 store.write().active_tab = ActiveTab::Gpu;
             }
         } else if render_text_nav(ui, &ctx, "GP", tr(lang, "gpu"), active_tab == ActiveTab::Gpu, collapsed) {
             store.write().active_tab = ActiveTab::Gpu;
         }
-        if render_spark_nav(ui, &ctx, "DK", tr(lang, "disk"), &format!("{:.0}%", disk_pct), theme::color_for_percent(disk_pct), &disk_buf, Some((0.0, 100.0)), theme::COLOR_ACCENT_SOFT, active_tab == ActiveTab::Disk, collapsed) {
+        if let Some(ref db) = disk_buf {
+            let (disk_text, disk_col) = percent_or_na(disk_pct);
+            if render_spark_nav(ui, &ctx, "DK", tr(lang, "disk"), &disk_text, disk_col, db, Some((0.0, 100.0)), theme::COLOR_ACCENT_SOFT, active_tab == ActiveTab::Disk, collapsed) {
+                store.write().active_tab = ActiveTab::Disk;
+            }
+        } else if render_text_nav(ui, &ctx, "DK", tr(lang, "disk"), active_tab == ActiveTab::Disk, collapsed) {
             store.write().active_tab = ActiveTab::Disk;
         }
-        if render_spark_nav(ui, &ctx, "NT", tr(lang, "network"), &format_throughput(net_rx, net_unit), theme::text_primary(&ctx), &net_buf, None, theme::COLOR_ACCENT_VIOLET, active_tab == ActiveTab::Network, collapsed) {
+        if let Some(ref nb) = net_buf {
+            if render_spark_nav(ui, &ctx, "NT", tr(lang, "network"), &format_throughput(net_rx, net_unit), theme::text_primary(&ctx), nb, None, theme::COLOR_ACCENT_VIOLET, active_tab == ActiveTab::Network, collapsed) {
+                store.write().active_tab = ActiveTab::Network;
+            }
+        } else if render_text_nav(ui, &ctx, "NT", tr(lang, "network"), active_tab == ActiveTab::Network, collapsed) {
             store.write().active_tab = ActiveTab::Network;
         }
 

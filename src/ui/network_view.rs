@@ -9,13 +9,13 @@ use crate::utils::{format_bytes, format_throughput};
 
 /// Windows 11 Task Manager style Network Performance view with dual area sparklines & port lookup.
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut String) {
-    let (rx_rate, tx_rate, rx_buf, tx_buf, interfaces, ports, net_unit, lang) = {
+    let (rx_rate, tx_rate, rx_data, tx_data, interfaces, ports, net_unit, lang) = {
         let r = store.read();
         (
             r.net_rx.last().map(|d| d.value).unwrap_or(0.0),
             r.net_tx.last().map(|d| d.value).unwrap_or(0.0),
-            r.net_rx.clone(),
-            r.net_tx.clone(),
+            r.net_rx.window(90.0),
+            r.net_tx.window(90.0),
             r.network_interfaces.clone(),
             r.ports.clone(),
             r.network_unit,
@@ -50,8 +50,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut S
                                     ui.label(RichText::new(format_throughput(rx_rate, net_unit)).color(theme::COLOR_ACCENT_SOFT).size(theme::TYPE_TITLE).strong());
                                 });
                             });
-                            let d = rx_buf.to_vec();
-                            widgets::area_sparkline(ui, &d[d.len().saturating_sub(90)..], theme::COLOR_ACCENT_SOFT, Vec2::new(ui.available_width(), 94.0), None, false);
+                            widgets::area_sparkline(ui, &rx_data, theme::COLOR_ACCENT_SOFT, Vec2::new(ui.available_width(), 94.0), None, false);
                             ui.label(RichText::new(if is_en { "Incoming rate (90s)" } else { "Tốc độ tải xuống (90 giây)" }).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                         });
                     });
@@ -64,8 +63,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut S
                                     ui.label(RichText::new(format_throughput(tx_rate, net_unit)).color(theme::COLOR_ACCENT).size(theme::TYPE_TITLE).strong());
                                 });
                             });
-                            let d = tx_buf.to_vec();
-                            widgets::area_sparkline(ui, &d[d.len().saturating_sub(90)..], theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 94.0), None, false);
+                            widgets::area_sparkline(ui, &tx_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 94.0), None, false);
                             ui.label(RichText::new(if is_en { "Outgoing rate (90s)" } else { "Tốc độ tải lên (90 giây)" }).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                         });
                     });

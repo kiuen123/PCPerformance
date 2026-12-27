@@ -4,10 +4,21 @@ pub struct LockingProcess {
     pub pid: u32,
     pub name: String,
     pub app_type: String,
+    /// Seconds since the Unix epoch.
+    pub start_time: u64,
 }
 
+/// Convert a FILETIME (100 ns ticks since 1601) to whole seconds since the Unix epoch.
 #[cfg(windows)]
-pub fn find_locking_processes(path: &str) -> Result<Vec<LockingProcess>, String> {
+pub fn filetime_to_unix_secs(low: u32, high: u32) -> u64 {
+    const SECS_1601_TO_1970: u64 = 11_644_473_600;
+    let ticks = (u64::from(high) << 32) | u64::from(low);
+    (ticks / 10_000_000).saturating_sub(SECS_1601_TO_1970)
+}
+
+/// `is_en` selects the language (English or Vietnamese) of the returned texts.
+#[cfg(windows)]
+pub fn find_locking_processes(path: &str, is_en: bool) -> Result<Vec<LockingProcess>, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -71,10 +82,10 @@ pub fn find_locking_processes(path: &str) -> Result<Vec<LockingProcess>, String>
 
     let trimmed = path.trim().trim_matches('"');
     if trimmed.is_empty() {
-        return Err("Empty path".to_string());
+        return Err(if is_en { "Empty path" } else { "Đường dẫn trống" }.to_string());
     }
     if !Path::new(trimmed).exists() {
-        return Err("File or folder does not exist".to_string());
+        return Err(if is_en { "File or folder does not exist" } else { "File hoặc thư mục không tồn tại" }.to_string());
     }
 
     // Restart Manager works directly on files; for folders we check up to 50 direct child files.
@@ -83,13 +94,11 @@ pub fn find_locking_processes(path: &str) -> Result<Vec<LockingProcess>, String>
     if p.is_file() {
         wide_files.push(p.as_os_str().encode_wide().chain(Some(0)).collect());
     } else if p.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(p) {
-            for entry in entries.flatten().take(50) {
-                let ep = entry.path();
-                if ep.is_file() {
-                    wide_files.push(ep.as_os_str().encode_wide().chain(Some(0)).collect());
-                }
-            }
+        let entries = std::fs::read_dir(p).map_err(|e| {
+            format!("{}: {}", if is_en { "Cannot read folder" } else { "Không đọc được thư mục" }, e)
+        })?;
+        for ep in entries.flatten().map(|e| e.path()).filter(|ep| ep.is_file()).take(50) {
+            wide_files.push(ep.as_os_str().encode_wide().chain(Some(0)).collect());
         }
         if wide_files.is_empty() {
             return Ok(Vec::new());
@@ -103,7 +112,7 @@ pub fn find_locking_processes(path: &str) -> Result<Vec<LockingProcess>, String>
         let mut session_key = [0u16; CCH_RM_SESSION_KEY + 1];
         let res = RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr());
         if res != 0 {
-            return Err(format!("RmStartSession failed (code {})", res));
+            return Err(format!("RmStartSession {} {})", if is_en { "failed (code" } else { "lỗi (mã" }, res));
         }
 
         let reg = RmRegisterResources(
@@ -117,67 +126,96 @@ pub fn find_locking_processes(path: &str) -> Result<Vec<LockingProcess>, String>
         );
         if reg != 0 {
             let _ = RmEndSession(session_handle);
-            return Err(format!("RmRegisterResources failed (code {})", reg));
+            return Err(format!("RmRegisterResources {} {})", if is_en { "failed (code" } else { "lỗi (mã" }, reg));
         }
 
-        let mut needed: u32 = 0;
+        // The first call only asks for the size. The list can grow between calls, so retry.
+        let mut buffer: Vec<RmProcessInfo> = Vec::new();
         let mut count: u32 = 0;
-        let mut reasons: u32 = 0;
-        let mut list_res = RmGetList(
-            session_handle,
-            &mut needed,
-            &mut count,
-            std::ptr::null_mut(),
-            &mut reasons,
-        );
-
-        let mut procs = Vec::new();
-        if list_res == ERROR_MORE_DATA && needed > 0 {
-            let mut buffer: Vec<RmProcessInfo> = vec![std::mem::zeroed(); needed as usize];
-            count = needed;
+        let mut list_res = ERROR_MORE_DATA;
+        for _ in 0..6 {
+            let mut needed: u32 = 0;
+            let mut reasons: u32 = 0;
+            count = buffer.len() as u32;
             list_res = RmGetList(
                 session_handle,
                 &mut needed,
                 &mut count,
-                buffer.as_mut_ptr(),
+                if buffer.is_empty() { std::ptr::null_mut() } else { buffer.as_mut_ptr() },
                 &mut reasons,
             );
-            if list_res == 0 {
-                for info in buffer.into_iter().take(count as usize) {
-                    let end = info
-                        .str_app_name
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(info.str_app_name.len());
-                    let name = String::from_utf16_lossy(&info.str_app_name[..end]);
-                    let app_type = match info.application_type {
-                        1 => "Main Window",
-                        2 => "Other Window",
-                        3 => "Service",
-                        4 => "Explorer",
-                        5 => "Console",
-                        1000 => "Critical",
-                        _ => "Unknown",
-                    }
-                    .to_string();
-                    procs.push(LockingProcess {
-                        pid: info.process.dw_process_id,
-                        name,
-                        app_type,
-                    });
-                }
+            if list_res != ERROR_MORE_DATA {
+                break;
             }
+            buffer = vec![std::mem::zeroed(); needed as usize + 4];
+        }
+        let _ = RmEndSession(session_handle);
+        if list_res != 0 {
+            return Err(format!("RmGetList {} {})", if is_en { "failed (code" } else { "lỗi (mã" }, list_res));
         }
 
-        let _ = RmEndSession(session_handle);
-        if list_res != 0 && list_res != ERROR_MORE_DATA {
-            return Err(format!("RmGetList failed (code {})", list_res));
+        let mut procs = Vec::new();
+        for info in buffer.into_iter().take(count as usize) {
+            let end = info
+                .str_app_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.str_app_name.len());
+            let name = String::from_utf16_lossy(&info.str_app_name[..end]);
+            let app_type = match info.application_type {
+                1 => if is_en { "Main Window" } else { "Cửa sổ chính" },
+                2 => if is_en { "Other Window" } else { "Cửa sổ khác" },
+                3 => if is_en { "Service" } else { "Dịch vụ" },
+                4 => "Explorer",
+                5 => "Console",
+                1000 => if is_en { "Critical" } else { "Hệ thống" },
+                _ => if is_en { "Unknown" } else { "Không rõ" },
+            }
+            .to_string();
+            procs.push(LockingProcess {
+                pid: info.process.dw_process_id,
+                name,
+                app_type,
+                start_time: filetime_to_unix_secs(
+                    info.process.process_start_time.dw_low_date_time,
+                    info.process.process_start_time.dw_high_date_time,
+                ),
+            });
         }
         Ok(procs)
     }
 }
 
 #[cfg(not(windows))]
-pub fn find_locking_processes(_path: &str) -> Result<Vec<LockingProcess>, String> {
-    Err("File lock detection is only supported on Windows".to_string())
+pub fn find_locking_processes(_path: &str, is_en: bool) -> Result<Vec<LockingProcess>, String> {
+    Err(if is_en {
+        "File lock detection is only supported on Windows"
+    } else {
+        "Chỉ hỗ trợ tìm file bị khóa trên Windows"
+    }
+    .to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filetime_converts_to_unix_seconds() {
+        let split = |ticks: u64| filetime_to_unix_secs(ticks as u32, (ticks >> 32) as u32);
+        assert_eq!(split(116_444_736_000_000_000), 0);
+        assert_eq!(split(116_444_736_000_000_000 + 1_700_000_000 * 10_000_000 + 9_999_999), 1_700_000_000);
+        assert_eq!(split(0), 0);
+    }
+
+    #[test]
+    fn finds_this_process_holding_a_file() {
+        let path = std::env::temp_dir().join(format!("pcperf_lock_{}.tmp", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let found = find_locking_processes(&path.to_string_lossy(), true);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        let me = found.unwrap().into_iter().find(|p| p.pid == std::process::id()).unwrap();
+        assert!(me.start_time > 1_700_000_000);
+    }
 }

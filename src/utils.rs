@@ -1,4 +1,4 @@
-/// Shared data types used across all layers of the application.
+//! Shared data types used across all layers of the application.
 
 /// A single data point in a time series: timestamp (seconds since app start) + value.
 #[derive(Clone, Debug)]
@@ -62,16 +62,17 @@ pub enum GpuVendor {
 
 /// Information about a running process.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub parent_pid: Option<u32>,
     pub name: String,
     pub exe_path: Option<String>,
+    /// Share of total CPU capacity, 0-100.
     pub cpu_usage: f32,
     pub gpu_usage: f32,
     pub memory_bytes: u64,
-    pub status: String,
+    /// Seconds since the Unix epoch. PID + start time identify a process even after PID reuse.
+    pub start_time: u64,
 }
 
 /// Process priority levels mapped to Windows priority classes.
@@ -84,12 +85,19 @@ pub enum ProcessPriority {
     High,
 }
 
+/// A process picked by the user. Actions are refused if the PID now belongs to another process.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcessTarget {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
 /// User-triggered action queued from UI to be executed by the collector thread.
 #[derive(Clone, Debug)]
 pub enum ProcessAction {
-    Kill(u32),
-    KillTree(u32),
-    SetPriority(u32, ProcessPriority),
+    Kill(ProcessTarget),
+    KillTree(ProcessTarget),
+    SetPriority(ProcessTarget, ProcessPriority),
 }
 
 /// Information about a disk.
@@ -107,6 +115,8 @@ pub struct DiskInfo {
     pub read_bytes_per_sec: f64,
     pub write_bytes_per_sec: f64,
     pub disk_type: String,
+    /// Temperature (°C) of the physical drive behind this volume, when it can be matched.
+    pub temperature_c: Option<f64>,
 }
 
 /// Active TCP/UDP port entry resolved to a process.

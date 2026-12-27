@@ -17,13 +17,34 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use chrono::Utc;
 use parking_lot::RwLock;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
 
 use crate::buffer::history::{self, HistoryRecord, TopProcessSnap};
 use crate::buffer::store::{MetricStore, ActiveTab};
-use crate::utils::SystemInfo;
+use crate::buffer::RingBuffer;
+use crate::utils::{DataPoint, SystemInfo};
 use self::gpu::GpuCollector;
 use self::network::NetworkCollector;
 use self::lhm_client::LhmClient;
+
+/// How often history records older than 30 days are dropped.
+const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Hardware name reduced to lowercase letters and digits, for comparing names across sources.
+fn normalize_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Push a live reading, or empty the buffer when there is none so the UI shows N/A.
+fn record_or_clear(buffer: &mut RingBuffer<DataPoint>, time: f64, value: Option<f64>) {
+    match value {
+        Some(v) => buffer.push(DataPoint::new(time, v)),
+        None => buffer.clear(),
+    }
+}
 
 /// Start the background thread that periodically polls hardware metrics.
 pub fn start_collector_thread(
@@ -56,7 +77,7 @@ pub fn start_collector_thread(
         
         // Initialize GPU collector
         let mut gpu_collector = GpuCollector::new();
-        let gpus = gpu_collector.get_gpu_info();
+        let gpus = gpu_collector.detect_gpus();
         let gpu_count = gpus.len();
         
         // Store static system info
@@ -84,17 +105,17 @@ pub fn start_collector_thread(
         let mut disks = sysinfo::Disks::new_with_refreshed_list();
         let mut components = sysinfo::Components::new_with_refreshed_list();
 
-        // Prune local history older than 30 days once at startup
+        // Prune local history older than 30 days at startup, then once a day
         history::prune_old_records();
-        
-        // Initial disk refresh
-        disk::collect_disks(&mut disks, &mut store.write(), &mut disk_collector, &lhm_client, 0.0);
-        
+        let mut last_prune = Instant::now();
+
         let start_time = Instant::now();
         let mut last_network_time = Instant::now();
         let mut tick = 0u64;
 
+        // Device I/O always happens before `store.write()`, so the UI never waits for hardware.
         loop {
+            let tick_start = Instant::now();
             let elapsed_time = start_time.elapsed().as_secs_f64();
             let current_tab = store.read().active_tab;
 
@@ -109,41 +130,51 @@ pub fn start_collector_thread(
             }
 
             // Tier 2: GPU, Network metrics, and sensor refresh (every 2s)
-            if tick % 2 == 0 {
+            if tick.is_multiple_of(2) {
                 components.refresh(true);
                 let now = Instant::now();
                 let net_delta = now.duration_since(last_network_time).as_secs_f64();
                 last_network_time = now;
                 
-                {
-                    let mut w_store = store.write();
-                    w_store.lhm_sensors = lhm_client.get_snapshot();
-                    gpu_collector.collect(&mut w_store, elapsed_time, &lhm_client);
-                    network_collector.collect(&mut w_store, elapsed_time, net_delta);
-                }
+                let lhm_sensors = lhm_client.get_snapshot();
+                let gpu_samples = gpu_collector.sample(&lhm_sensors.gpus, lhm_client.get_gpu_temp());
+                let interfaces = network_collector.sample(net_delta);
+
+                let mut w_store = store.write();
+                w_store.lhm_sensors = lhm_sensors;
+                gpu::store_gpus(&mut w_store, &gpu_samples, elapsed_time);
+                network::store_network(&mut w_store, interfaces, elapsed_time);
             }
 
             // Execute any queued process actions immediately
-            let actions = {
-                let mut w_store = store.write();
-                std::mem::take(&mut w_store.pending_process_actions)
-            };
+            // CPU % is a delta since the last refresh, so processes are measured at most once per tick
+            let mut processes_fresh = false;
+            let actions = std::mem::take(&mut store.write().pending_process_actions);
             if !actions.is_empty() {
-                sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-                process::execute_actions(&sys, actions);
-                sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+                processes_fresh = true;
+                let error = process::execute_actions(&sys, actions);
+                // Only drop the processes that are gone
+                sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+                let procs = process::collect_processes(&sys, &last_gpu_by_pid);
                 let mut w_store = store.write();
-                process::collect_processes(&sys, &last_gpu_by_pid, &mut w_store);
+                w_store.process_action_error = error;
+                process::store_processes(&mut w_store, procs);
             }
 
             // Tier 3: Disk & Processes (every 3s)
-            if tick % 3 == 0 {
+            let mut process_list_fresh = false;
+            if tick.is_multiple_of(3) {
                 if current_tab == ActiveTab::Processes || current_tab == ActiveTab::Dashboard || current_tab == ActiveTab::Network {
-                    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+                    if !processes_fresh {
+                        sys.refresh_processes(ProcessesToUpdate::All, true);
+                        processes_fresh = true;
+                    }
                     if current_tab == ActiveTab::Processes || current_tab == ActiveTab::Dashboard {
                         last_gpu_by_pid = gpu_proc_collector.collect();
-                        let mut w_store = store.write();
-                        process::collect_processes(&sys, &last_gpu_by_pid, &mut w_store);
+                        let procs = process::collect_processes(&sys, &last_gpu_by_pid);
+                        process::store_processes(&mut store.write(), procs);
+                        process_list_fresh = true;
                     }
                     if current_tab == ActiveTab::Network {
                         let pid_names: HashMap<u32, String> = sys
@@ -155,28 +186,31 @@ pub fn start_collector_thread(
                         store.write().ports = port_list;
                     }
                 }
-                {
-                    let mut w_store = store.write();
-                    disk::collect_disks(&mut disks, &mut w_store, &mut disk_collector, &lhm_client, elapsed_time);
-                }
+                let lhm_disks = lhm_client.get_snapshot().disks;
+                let disk_infos = disk::sample_disks(&mut disks, &mut disk_collector, &lhm_disks);
+                disk::store_disks(&mut store.write(), disk_infos, elapsed_time);
             }
 
             // Tier 4: Append local history snapshot every 10s (with top 5 CPU processes)
-            if tick % 10 == 0 || (tick == 1 && current_tab == ActiveTab::Dashboard) {
-                sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-                if current_tab == ActiveTab::Dashboard {
-                    last_gpu_by_pid = gpu_proc_collector.collect();
-                    let mut w_store = store.write();
-                    process::collect_processes(&sys, &last_gpu_by_pid, &mut w_store);
+            if tick.is_multiple_of(10) || (tick == 1 && current_tab == ActiveTab::Dashboard) {
+                if !processes_fresh {
+                    sys.refresh_processes(ProcessesToUpdate::All, true);
                 }
-                if tick % 10 == 0 {
+                if current_tab == ActiveTab::Dashboard && !process_list_fresh {
+                    last_gpu_by_pid = gpu_proc_collector.collect();
+                    let procs = process::collect_processes(&sys, &last_gpu_by_pid);
+                    process::store_processes(&mut store.write(), procs);
+                }
+                if tick.is_multiple_of(10) {
+                    // sysinfo reports 100% per logical CPU; scale to total capacity like the process list
+                    let cpu_count = sys.cpus().len().max(1) as f32;
                     let mut top: Vec<TopProcessSnap> = sys
                         .processes()
                         .iter()
                         .map(|(pid, p)| TopProcessSnap {
                             pid: pid.as_u32(),
                             name: p.name().to_string_lossy().to_string(),
-                            cpu_pct: p.cpu_usage(),
+                            cpu_pct: p.cpu_usage() / cpu_count,
                             memory_bytes: p.memory(),
                         })
                         .collect();
@@ -203,11 +237,16 @@ pub fn start_collector_thread(
                 }
             }
 
+            if last_prune.elapsed() >= HISTORY_PRUNE_INTERVAL {
+                history::prune_old_records();
+                last_prune = Instant::now();
+            }
+
             // Request UI thread to repaint
             ctx.request_repaint();
 
-            // Wait 1 second before next iteration
-            thread::sleep(Duration::from_secs(1));
+            // Keep a 1 second period including the time spent above
+            thread::sleep(Duration::from_secs(1).saturating_sub(tick_start.elapsed()));
             tick = tick.wrapping_add(1);
         }
     })

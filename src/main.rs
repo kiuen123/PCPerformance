@@ -12,6 +12,7 @@ use parking_lot::RwLock;
 use eframe::egui;
 use buffer::store::{AppLanguage, AppTheme, MetricStore};
 use collector::lhm_client::LhmClient;
+use collector::system_tools;
 use ui::PerfMonApp;
 use utils::NetworkUnit;
 
@@ -33,6 +34,16 @@ fn main() -> eframe::Result<()> {
     // Optional read-only MCP stdio server mode for AI assistants
     if std::env::args().any(|a| a == "--mcp") {
         mcp::run_mcp_stdio();
+        return Ok(());
+    }
+
+    // Sensors, services and most process actions need admin rights. They are requested here rather
+    // than in the manifest, so that `--mcp` can be started by an ordinary program. If the user
+    // declines, continue with what works without them. The flag stops a relaunch loop.
+    const ELEVATED_FLAG: &str = "--elevated";
+    if system_tools::is_elevated() {
+        std::thread::spawn(system_tools::repair_taskmgr_replacement);
+    } else if !std::env::args().any(|a| a == ELEVATED_FLAG) && system_tools::relaunch_elevated(ELEVATED_FLAG) {
         return Ok(());
     }
 

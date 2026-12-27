@@ -1,26 +1,15 @@
 use std::collections::HashMap;
-use std::process::Command;
+use crate::collector::system_tools::{decode_oem, run_system_tool};
 use crate::utils::PortEntry;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 /// Collect active TCP/UDP listening & established ports mapped to process names.
 pub fn collect_ports(pid_names: &HashMap<u32, String>) -> Vec<PortEntry> {
-    let mut cmd = Command::new("netstat");
-    cmd.args(["-ano"]);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let output = match cmd.output() {
+    let output = match run_system_tool("netstat.exe", &["-ano"]) {
         Ok(o) => o,
         Err(_) => return Vec::new(),
     };
 
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = decode_oem(&output.stdout);
     let mut entries = Vec::new();
 
     for line in text.lines() {

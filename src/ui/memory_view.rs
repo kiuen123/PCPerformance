@@ -9,14 +9,14 @@ use crate::utils::format_bytes;
 
 /// Windows 11 Task Manager style Memory Performance view.
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
-    let (ram_pct, ram_used, ram_total, swap_used, ram_buf, lang) = {
+    let (ram_pct, ram_used, ram_total, swap_used, ram_data, lang) = {
         let r = store.read();
         (
             r.ram_percent.last().map(|d| d.value).unwrap_or(0.0),
             r.ram_used.last().map(|d| d.value as u64).unwrap_or(0),
             r.system_info.ram_total_bytes,
             r.swap_used.last().map(|d| d.value as u64).unwrap_or(0),
-            r.ram_percent.clone(),
+            r.ram_percent.window(120.0),
             r.language,
         )
     };
@@ -37,9 +37,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 ui.add_space(12.0);
 
                 widgets::card(ui, &ctx, |ui| {
-                    let data = ram_buf.to_vec();
-                    let start = data.len().saturating_sub(120);
-                    widgets::area_sparkline(ui, &data[start..], theme::COLOR_ACCENT_VIOLET, Vec2::new(ui.available_width(), 220.0), Some((0.0, 100.0)), true);
+                    widgets::area_sparkline(ui, &ram_data, theme::COLOR_ACCENT_VIOLET, Vec2::new(ui.available_width(), 220.0), Some((0.0, 100.0)), true);
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if is_en { "Memory usage over recent 120 seconds (0 to 100%)" } else { "Mức dùng RAM trong 120 giây gần nhất (0 đến 100%)" })

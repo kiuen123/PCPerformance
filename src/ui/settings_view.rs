@@ -1,3 +1,4 @@
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use eframe::egui::{self, Frame, RichText, ScrollArea, Ui};
 use parking_lot::RwLock;
@@ -5,16 +6,33 @@ use parking_lot::RwLock;
 use crate::buffer::store::{AppLanguage, AppTheme, MetricStore};
 use crate::collector::system_tools;
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{poll_job, spawn_job, theme, widgets};
 use crate::utils::NetworkUnit;
 
-pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr_status: &mut String) {
+/// Cached Task Manager replacement state; reading or changing it runs a process.
+#[derive(Default)]
+pub struct TaskmgrState {
+    active: Option<bool>,
+    status: String,
+    /// Pending check or toggle: the current state and, for a toggle, its message.
+    pending: Option<Receiver<(bool, String)>>,
+}
+
+pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut TaskmgrState) {
     let (current_lang, current_theme, current_unit, current_window) = {
         let r = store.read();
         (r.language, r.theme, r.network_unit, r.dashboard_window)
     };
     let ctx = ui.ctx().clone();
     let is_en = current_lang == AppLanguage::English;
+
+    if let Some((active, status)) = poll_job(&mut taskmgr.pending) {
+        taskmgr.active = Some(active);
+        taskmgr.status = status;
+    }
+    if taskmgr.active.is_none() && taskmgr.pending.is_none() {
+        taskmgr.pending = Some(spawn_job(&ctx, || (system_tools::is_replacing_taskmgr(), String::new())));
+    }
 
     Frame::NONE
         .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
@@ -113,7 +131,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr_status: &mu
                         ui,
                         &ctx,
                         if is_en { "Chart time window" } else { "Khung thời gian biểu đồ" },
-                        if is_en { "Number of samples shown on Dashboard charts" } else { "Khoảng thời gian hiển thị trên biểu đồ bảng điều khiển" },
+                        if is_en { "Time span shown on Dashboard charts" } else { "Khoảng thời gian hiển thị trên biểu đồ bảng điều khiển" },
                         |ui| {
                             let mut selected_window = current_window;
                             let label_for = |w: usize| match w {
@@ -138,14 +156,14 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr_status: &mu
                     ui.add_space(16.0);
 
                     // 5. Replace Windows Task Manager
-                    let taskmgr_caption = if taskmgr_status.is_empty() {
+                    let taskmgr_caption = if taskmgr.status.is_empty() {
                         if is_en {
                             "Intercept Ctrl+Shift+Esc using IFEO".to_string()
                         } else {
                             "Thay thế Task Manager qua registry IFEO".to_string()
                         }
                     } else {
-                        taskmgr_status.clone()
+                        taskmgr.status.clone()
                     };
                     setting_row(
                         ui,
@@ -153,23 +171,23 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr_status: &mu
                         tr(current_lang, "replace_taskmgr"),
                         &taskmgr_caption,
                         |ui| {
-                            let active = system_tools::is_replacing_taskmgr();
-                            let btn_label = if active {
+                            let active = taskmgr.active.unwrap_or(false);
+                            let btn_label = if taskmgr.pending.is_some() {
+                                if is_en { "Please wait..." } else { "Vui lòng chờ..." }
+                            } else if active {
                                 tr(current_lang, "replace_taskmgr_disable")
                             } else {
                                 tr(current_lang, "replace_taskmgr_enable")
                             };
-                            if ui.button(btn_label).clicked() {
-                                match system_tools::set_replace_taskmgr(!active) {
-                                    Ok(()) => {
-                                        *taskmgr_status = if !active {
-                                            "Enabled".to_string()
-                                        } else {
-                                            "Disabled".to_string()
-                                        };
-                                    }
-                                    Err(e) => *taskmgr_status = e,
-                                }
+                            if ui.add_enabled(taskmgr.pending.is_none(), egui::Button::new(btn_label)).clicked() {
+                                taskmgr.pending = Some(spawn_job(&ctx, move || {
+                                    let status = match system_tools::set_replace_taskmgr(!active) {
+                                        Ok(()) if active => if is_en { "Disabled" } else { "Đã tắt" }.to_string(),
+                                        Ok(()) => if is_en { "Enabled" } else { "Đã bật" }.to_string(),
+                                        Err(e) => format!("{}: {}", if is_en { "Failed" } else { "Thất bại" }, e),
+                                    };
+                                    (system_tools::is_replacing_taskmgr(), status)
+                                }));
                             }
                         },
                     );
