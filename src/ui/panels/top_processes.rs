@@ -1,9 +1,71 @@
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{RichText, Ui};
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::components::{self, trim_name};
 use crate::ui::theme;
 use crate::utils::{format_bytes, ProcessInfo};
+
+#[derive(Clone, Copy)]
+enum TopMetric {
+    Cpu,
+    Gpu,
+    Ram,
+}
+
+fn process_column(
+    ui: &mut Ui,
+    title: &str,
+    metric: TopMetric,
+    items: &[ProcessInfo],
+    width: f32,
+    ram_total: u64,
+    is_en: bool,
+) {
+    let ctx = ui.ctx().clone();
+    ui.set_width(width);
+    ui.label(components::body_muted(&ctx, title).strong());
+    ui.add_space(4.0);
+    if items.is_empty() {
+        ui.label(components::meta(
+            &ctx,
+            if is_en { "Sampling..." } else { "Đang lấy mẫu..." },
+        ));
+        return;
+    }
+    for p in items {
+        let (val_text, pct, col) = match metric {
+            TopMetric::Cpu => (
+                format!("{:.1}%", p.cpu_usage),
+                p.cpu_usage as f64,
+                theme::color_for_percent(p.cpu_usage as f64),
+            ),
+            TopMetric::Gpu => (
+                format!("{:.1}%", p.gpu_usage),
+                p.gpu_usage as f64,
+                theme::color_for_percent(p.gpu_usage as f64),
+            ),
+            TopMetric::Ram => {
+                let rp = if ram_total > 0 {
+                    (p.memory_bytes as f64 / ram_total as f64) * 100.0
+                } else {
+                    0.0
+                };
+                (format_bytes(p.memory_bytes), rp, theme::color_for_percent(rp))
+            }
+        };
+        components::split_row(
+            ui,
+            |ui| {
+                ui.label(components::body(&ctx, trim_name(&p.name, 22)));
+            },
+            |ui| {
+                ui.label(RichText::new(val_text).color(col).size(theme::TYPE_BODY).strong());
+            },
+        );
+        components::flat_bar(ui, &ctx, pct, col, 3.0);
+        ui.add_space(5.0);
+    }
+}
 
 /// Top 5 processes by CPU, GPU and RAM.
 pub struct TopProcessesPanel {
@@ -33,99 +95,51 @@ impl TopProcessesPanel {
         let mut open_all = false;
 
         components::bento_card(ui, &ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if is_en { "Top Processes" } else { "Tiến trình tải cao" })
-                        .color(theme::text_primary(&ctx))
-                        .size(theme::TYPE_TITLE)
-                        .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            components::split_row(
+                ui,
+                |ui| {
+                    ui.label(components::title(
+                        &ctx,
+                        if is_en { "Top Processes" } else { "Tiến trình tải cao" },
+                    ));
+                },
+                |ui| {
                     if ui.button(if is_en { "View all" } else { "Xem tất cả" }).clicked() {
                         open_all = true;
                     }
-                });
-            });
+                },
+            );
             ui.add_space(8.0);
 
             let inner_w = ui.available_width();
             let p_cols = if inner_w >= 720.0 { 3 } else { 1 };
             let p_gap = 14.0_f32;
-            let p_w = (inner_w - p_gap * (p_cols - 1) as f32) / p_cols as f32;
-
-            let draw_proc_col = |ui: &mut Ui, title: &str, mode: u8, items: &[ProcessInfo]| {
-                ui.set_width(p_w);
-                ui.label(RichText::new(title).color(theme::text_secondary(&ctx)).size(theme::TYPE_BODY).strong());
-                ui.add_space(4.0);
-                if items.is_empty() {
-                    ui.label(
-                        RichText::new(if is_en { "Sampling..." } else { "Đang lấy mẫu..." })
-                            .color(theme::text_secondary(&ctx))
-                            .size(theme::TYPE_META),
-                    );
-                    return;
-                }
-                for p in items {
-                    let (val_text, pct, col) = match mode {
-                        0 => (
-                            format!("{:.1}%", p.cpu_usage),
-                            p.cpu_usage as f64,
-                            theme::color_for_percent(p.cpu_usage as f64),
-                        ),
-                        1 => (
-                            format!("{:.1}%", p.gpu_usage),
-                            p.gpu_usage as f64,
-                            theme::color_for_percent(p.gpu_usage as f64),
-                        ),
-                        _ => {
-                            let rp = if self.ram_total > 0 {
-                                (p.memory_bytes as f64 / self.ram_total as f64) * 100.0
-                            } else {
-                                0.0
-                            };
-                            (format_bytes(p.memory_bytes), rp, theme::color_for_percent(rp))
-                        }
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(trim_name(&p.name, 22))
-                                .color(theme::text_primary(&ctx))
-                                .size(theme::TYPE_BODY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(val_text).color(col).size(theme::TYPE_BODY).strong());
-                        });
-                    });
-                    components::flat_bar(ui, &ctx, pct, col, 3.0);
-                    ui.add_space(5.0);
-                }
-            };
+            let p_w = components::column_width(inner_w, p_gap, p_cols);
 
             if p_cols == 3 {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = p_gap;
-                    ui.vertical(|ui| draw_proc_col(ui, "Top 5 CPU", 0, &self.top_cpu));
-                    ui.vertical(|ui| draw_proc_col(ui, "Top 5 GPU", 1, &self.top_gpu));
-                    ui.vertical(|ui| draw_proc_col(ui, "Top 5 RAM", 2, &self.top_ram));
+                    ui.vertical(|ui| process_column(ui, "Top 5 CPU", TopMetric::Cpu, &self.top_cpu, p_w, self.ram_total, is_en));
+                    ui.vertical(|ui| process_column(ui, "Top 5 GPU", TopMetric::Gpu, &self.top_gpu, p_w, self.ram_total, is_en));
+                    ui.vertical(|ui| process_column(ui, "Top 5 RAM", TopMetric::Ram, &self.top_ram, p_w, self.ram_total, is_en));
                 });
             } else {
-                draw_proc_col(ui, "Top 5 CPU", 0, &self.top_cpu);
+                process_column(ui, "Top 5 CPU", TopMetric::Cpu, &self.top_cpu, p_w, self.ram_total, is_en);
                 ui.add_space(8.0);
-                draw_proc_col(ui, "Top 5 GPU", 1, &self.top_gpu);
+                process_column(ui, "Top 5 GPU", TopMetric::Gpu, &self.top_gpu, p_w, self.ram_total, is_en);
                 ui.add_space(8.0);
-                draw_proc_col(ui, "Top 5 RAM", 2, &self.top_ram);
+                process_column(ui, "Top 5 RAM", TopMetric::Ram, &self.top_ram, p_w, self.ram_total, is_en);
             }
 
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(if is_en {
+            ui.label(components::meta(
+                &ctx,
+                if is_en {
                     format!("Showing top 5 per resource out of {} running processes", self.total_procs)
                 } else {
                     format!("Hiển thị 5 tiến trình cao nhất mỗi mục trên tổng {} tiến trình", self.total_procs)
-                })
-                .color(theme::text_secondary(&ctx))
-                .size(theme::TYPE_META),
-            );
+                },
+            ));
         });
 
         open_all

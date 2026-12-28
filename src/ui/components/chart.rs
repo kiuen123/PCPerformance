@@ -127,7 +127,7 @@ pub fn area_sparkline(
 }
 
 /// Filled area sparkline with optional Y-axis min/mid/max labels (RustWTM style).
-pub fn labeled_area_chart(
+fn labeled_area_chart(
     ui: &mut Ui,
     data: &[DataPoint],
     color: Color32,

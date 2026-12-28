@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText, Ui, Vec2};
+use eframe::egui::{RichText, Ui, Vec2};
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::components::{self, trim_name};
@@ -6,11 +6,85 @@ use crate::ui::theme;
 use crate::ui::translation::tr;
 use crate::utils::{format_bytes, format_throughput, DataPoint, NetworkInterfaceInfo, NetworkUnit};
 
+struct InterfaceSnapshot {
+    info: NetworkInterfaceInfo,
+    rx: Vec<DataPoint>,
+    tx: Vec<DataPoint>,
+}
+
+fn interface_tile(
+    ui: &mut Ui,
+    iface: &NetworkInterfaceInfo,
+    rx: &[DataPoint],
+    tx: &[DataPoint],
+    width: f32,
+    unit: NetworkUnit,
+    is_en: bool,
+) {
+    let ctx = ui.ctx().clone();
+    let max_v = rx
+        .iter()
+        .chain(tx.iter())
+        .map(|d| d.value)
+        .fold(0.0_f64, f64::max)
+        * 1.15;
+    let max_v = max_v.max(1024.0);
+
+    ui.allocate_ui(Vec2::new(width, 138.0), |ui| {
+        components::sub_card(ui, &ctx, width, |ui| {
+            components::split_row(
+                ui,
+                |ui| {
+                    ui.label(components::body(&ctx, trim_name(&iface.name, 30)).strong());
+                },
+                |ui| {
+                    ui.label(
+                        RichText::new(format!("TX {}", format_throughput(iface.tx_bytes_per_sec, unit)))
+                            .color(theme::COLOR_NET_TX)
+                            .size(theme::TYPE_META)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!("RX {}", format_throughput(iface.rx_bytes_per_sec, unit)))
+                            .color(theme::COLOR_NET_RX)
+                            .size(theme::TYPE_META)
+                            .strong(),
+                    );
+                },
+            );
+            ui.add_space(4.0);
+            components::dual_line_chart(
+                ui,
+                rx,
+                theme::COLOR_NET_RX,
+                tx,
+                theme::COLOR_NET_TX,
+                Vec2::new(ui.available_width(), 72.0),
+                [
+                    &format_throughput(max_v, unit),
+                    &format_throughput(max_v / 2.0, unit),
+                    "0",
+                ],
+            );
+            ui.add_space(4.0);
+            ui.label(components::meta(
+                &ctx,
+                format!(
+                    "{total} RX {} | {total} TX {}",
+                    format_bytes(iface.total_rx_bytes),
+                    format_bytes(iface.total_tx_bytes),
+                    total = if is_en { "Total" } else { "Tổng" }
+                ),
+            ));
+        });
+    });
+}
+
 /// Per-interface dual RX/TX charts.
 pub struct NetworkPanel {
     lang: AppLanguage,
     net_unit: NetworkUnit,
-    active_ifaces: Vec<(NetworkInterfaceInfo, Vec<DataPoint>, Vec<DataPoint>)>,
+    active_ifaces: Vec<InterfaceSnapshot>,
 }
 
 impl NetworkPanel {
@@ -25,7 +99,7 @@ impl NetworkPanel {
         }
         active.sort_by_key(|i| std::cmp::Reverse(i.total_rx_bytes + i.total_tx_bytes));
         let window = store.dashboard_window as f64;
-        let active_ifaces: Vec<_> = active
+        let active_ifaces = active
             .into_iter()
             .map(|i| {
                 let (rx, tx) = store
@@ -33,7 +107,7 @@ impl NetworkPanel {
                     .get(&i.name)
                     .map(|(rb, tb)| (rb.window(window), tb.window(window)))
                     .unwrap_or_default();
-                (i.clone(), rx, tx)
+                InterfaceSnapshot { info: i.clone(), rx, tx }
             })
             .collect();
         Self {
@@ -49,31 +123,28 @@ impl NetworkPanel {
         let mut open_details = false;
 
         components::bento_card(ui, &ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(self.lang, "network"))
-                        .color(theme::text_primary(&ctx))
-                        .size(theme::TYPE_TITLE)
-                        .strong(),
-                );
-                ui.add_space(12.0);
-                ui.label(RichText::new(if is_en { "Download (RX)" } else { "Tải xuống (RX)" }).color(theme::COLOR_NET_RX).size(theme::TYPE_META).strong());
-                ui.label(RichText::new("|").color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
-                ui.label(RichText::new(if is_en { "Upload (TX)" } else { "Tải lên (TX)" }).color(theme::COLOR_NET_TX).size(theme::TYPE_META).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            components::split_row(
+                ui,
+                |ui| {
+                    ui.label(components::title(&ctx, tr(self.lang, "network")));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(if is_en { "Download (RX)" } else { "Tải xuống (RX)" }).color(theme::COLOR_NET_RX).size(theme::TYPE_META).strong());
+                    ui.label(components::meta(&ctx, "|"));
+                    ui.label(RichText::new(if is_en { "Upload (TX)" } else { "Tải lên (TX)" }).color(theme::COLOR_NET_TX).size(theme::TYPE_META).strong());
+                },
+                |ui| {
                     if ui.button(if is_en { "Details" } else { "Chi tiết" }).clicked() {
                         open_details = true;
                     }
-                });
-            });
+                },
+            );
             ui.add_space(8.0);
 
             if self.active_ifaces.is_empty() {
-                ui.label(
-                    RichText::new(if is_en { "No network adapters active" } else { "Chưa có đường mạng hoạt động" })
-                        .color(theme::text_secondary(&ctx))
-                        .size(theme::TYPE_META),
-                );
+                ui.label(components::meta(
+                    &ctx,
+                    if is_en { "No network adapters active" } else { "Chưa có đường mạng hoạt động" },
+                ));
             } else {
                 let inner_w = ui.available_width();
                 let n_cols = if self.active_ifaces.len() == 1 {
@@ -84,71 +155,13 @@ impl NetworkPanel {
                     1
                 };
                 let n_gap = 10.0_f32;
-                let n_w = (inner_w - n_gap * (n_cols - 1) as f32) / n_cols as f32;
+                let n_w = components::column_width(inner_w, n_gap, n_cols);
 
                 for chunk in self.active_ifaces.chunks(n_cols) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = n_gap;
-                        for (iface, rx_s, tx_s) in chunk {
-                            let max_v = rx_s
-                                .iter()
-                                .chain(tx_s.iter())
-                                .map(|d| d.value)
-                                .fold(0.0_f64, f64::max)
-                                * 1.15;
-                            let max_v = max_v.max(1024.0);
-
-                            ui.allocate_ui(Vec2::new(n_w, 138.0), |ui| {
-                                components::sub_card(ui, &ctx, n_w, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(trim_name(&iface.name, 30))
-                                                .color(theme::text_primary(&ctx))
-                                                .size(theme::TYPE_BODY)
-                                                .strong(),
-                                        );
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("TX {}", format_throughput(iface.tx_bytes_per_sec, self.net_unit)))
-                                                    .color(theme::COLOR_NET_TX)
-                                                    .size(theme::TYPE_META)
-                                                    .strong(),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!("RX {}", format_throughput(iface.rx_bytes_per_sec, self.net_unit)))
-                                                    .color(theme::COLOR_NET_RX)
-                                                    .size(theme::TYPE_META)
-                                                    .strong(),
-                                            );
-                                        });
-                                    });
-                                    ui.add_space(4.0);
-                                    components::dual_line_chart(
-                                        ui,
-                                        rx_s,
-                                        theme::COLOR_NET_RX,
-                                        tx_s,
-                                        theme::COLOR_NET_TX,
-                                        Vec2::new(ui.available_width(), 72.0),
-                                        [
-                                            &format_throughput(max_v, self.net_unit),
-                                            &format_throughput(max_v / 2.0, self.net_unit),
-                                            "0",
-                                        ],
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{total} RX {} | {total} TX {}",
-                                            format_bytes(iface.total_rx_bytes),
-                                            format_bytes(iface.total_tx_bytes),
-                                            total = if is_en { "Total" } else { "Tổng" }
-                                        ))
-                                        .color(theme::text_secondary(&ctx))
-                                        .size(theme::TYPE_META),
-                                    );
-                                });
-                            });
+                        for entry in chunk {
+                            interface_tile(ui, &entry.info, &entry.rx, &entry.tx, n_w, self.net_unit, is_en);
                         }
                     });
                     ui.add_space(n_gap);
