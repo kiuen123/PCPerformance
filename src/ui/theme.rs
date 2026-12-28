@@ -34,6 +34,13 @@ pub const COLOR_ACCENT_SOFT: Color32 = Color32::from_rgb(96, 165, 250);   // Sha
 // Semantic alias mapped strictly to the 2-color system (Neutral / Accent shades)
 pub const COLOR_GOOD: Color32 = COLOR_ACCENT_SOFT;
 
+// Severity and network series colors
+pub const COLOR_OK: Color32 = Color32::from_rgb(34, 197, 94);
+pub const COLOR_WARN: Color32 = Color32::from_rgb(245, 158, 11);
+pub const COLOR_DANGER: Color32 = Color32::from_rgb(239, 68, 68);
+pub const COLOR_NET_RX: Color32 = Color32::from_rgb(96, 165, 250);
+pub const COLOR_NET_TX: Color32 = Color32::from_rgb(34, 197, 94);
+
 // ─── Dynamic Theme Helpers ───────────────────────────────────────────────────
 pub fn bg(ctx: &Context) -> Color32 {
     if ctx.style().visuals.dark_mode { COLOR_BG } else { LIGHT_BG }
@@ -79,11 +86,25 @@ pub fn accent_color() -> Color32 {
 /// < 50% green (low/safe), 50..=80% amber (moderate/elevated), > 80% red (high/critical).
 pub fn color_for_percent(value: f64) -> Color32 {
     if value > 80.0 {
-        Color32::from_rgb(239, 68, 68)
+        COLOR_DANGER
     } else if value >= 50.0 {
-        Color32::from_rgb(245, 158, 11)
+        COLOR_WARN
     } else {
-        Color32::from_rgb(34, 197, 94)
+        COLOR_OK
+    }
+}
+
+/// Return temperature safety color per user spec:
+/// < 65°C cool green, 65..=82°C warm amber, > 82°C hot red.
+pub fn color_for_temperature(temp_c: f64) -> Color32 {
+    if temp_c <= 0.0 {
+        COLOR_TEXT_SECONDARY
+    } else if temp_c < 65.0 {
+        COLOR_OK
+    } else if temp_c <= 82.0 {
+        COLOR_WARN
+    } else {
+        COLOR_DANGER
     }
 }
 

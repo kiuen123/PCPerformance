@@ -18,6 +18,7 @@ mod disk_view;
 mod history_view;
 mod network_view;
 mod overlay;
+mod panels;
 mod process_view;
 mod sensors_view;
 mod settings_view;
@@ -465,5 +466,89 @@ mod tests {
             }
         }
         app.lhm_client.shutdown();
+    }
+
+    /// Run one frame and return the drawn texts with the centers of their positions.
+    fn texts(ctx: &Context, width: f32, events: Vec<egui::Event>, draw: impl FnMut(&Context)) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 6000.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, draw)
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A panel needs neither the dashboard around it nor a wide window, and may appear twice.
+    #[test]
+    fn panels_draw_anywhere_and_twice() {
+        for with_data in [false, true] {
+            let mut store = MetricStore::new();
+            store.language = AppLanguage::English;
+            if with_data {
+                populate(&mut store);
+                populate_multi(&mut store);
+            }
+            for width in [320.0, 1200.0] {
+                let ctx = Context::default();
+                let draw = || {
+                    texts(&ctx, width, vec![], |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            for _ in 0..2 {
+                                panels::AlertsPanel::from_store(&store).show(ui);
+                                panels::CpuPanel::from_store(&store).show(ui);
+                                panels::RamPanel::from_store(&store).show(ui);
+                                panels::GpuPanel::from_store(&store).show(ui);
+                                panels::DiskPanel::from_store(&store).show(ui);
+                                panels::NetworkPanel::from_store(&store).show(ui);
+                                panels::TopProcessesPanel::from_store(&store).show(ui);
+                            }
+                        });
+                    })
+                };
+                draw();
+                let texts = draw();
+                assert!(!texts.iter().any(|(t, _)| t.contains("First use of")), "ID clash: {texts:?}");
+                for expected in ["CPU |", "Top 5 GPU"] {
+                    let count = texts.iter().filter(|(t, _)| t.starts_with(expected)).count();
+                    assert_eq!(count, 2, "{expected:?} at width {width}: {texts:?}");
+                }
+            }
+        }
+    }
+
+    /// The panels only report a click; the dashboard must still switch the tab.
+    #[test]
+    fn dashboard_buttons_open_their_tab() {
+        for (label, tab) in [("Details", ActiveTab::Network), ("View all", ActiveTab::Processes)] {
+            let store = Arc::new(RwLock::new(MetricStore::new()));
+            populate(&mut store.write());
+            store.write().language = AppLanguage::English;
+            let ctx = Context::default();
+            let frame = |events| {
+                texts(&ctx, 1200.0, events, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| dashboard::render(ui, &store));
+                })
+            };
+            frame(vec![]);
+            let texts = frame(vec![]);
+            let pos = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{label:?} not in {texts:?}")).1;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert_eq!(store.read().active_tab, ActiveTab::Dashboard);
+            frame(vec![button(false)]);
+            assert_eq!(store.read().active_tab, tab, "after clicking {label:?}");
+        }
     }
 }
