@@ -4,8 +4,7 @@ use eframe::egui::{RichText, Ui};
 use crate::alerts::Alert;
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::leak::LeakSuspect;
-use crate::ui::components;
-use crate::ui::panels::trim_name;
+use crate::ui::components::{self, trim_name};
 use crate::ui::theme;
 use crate::utils::format_bytes;
 

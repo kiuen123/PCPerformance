@@ -1,8 +1,7 @@
 use eframe::egui::{self, RichText, Ui, Vec2};
 
 use crate::buffer::store::{AppLanguage, MetricStore};
-use crate::ui::components;
-use crate::ui::panels::trim_name;
+use crate::ui::components::{self, trim_name};
 use crate::ui::theme;
 use crate::ui::translation::tr;
 use crate::utils::{format_bytes, format_throughput, DataPoint, NetworkInterfaceInfo, NetworkUnit};

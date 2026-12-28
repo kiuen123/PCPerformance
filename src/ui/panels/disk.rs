@@ -1,8 +1,7 @@
 use eframe::egui::{self, RichText, Ui, Vec2};
 
 use crate::buffer::store::{AppLanguage, MetricStore};
-use crate::ui::components;
-use crate::ui::panels::trim_name;
+use crate::ui::components::{self, trim_name};
 use crate::ui::theme;
 use crate::ui::translation::tr;
 use crate::utils::{format_bytes, format_throughput, DataPoint, DiskInfo, NetworkUnit};
@@ -67,7 +66,7 @@ impl DiskPanel {
             } else {
                 let inner_w = ui.available_width();
                 let d_cols = if inner_w >= 440.0 { 2 } else { 1 };
-                let d_w = (inner_w - d_gap * (d_cols - 1) as f32) / d_cols as f32;
+                let d_w = components::column_width(inner_w, d_gap, d_cols);
                 let card_inner_w = (d_w - 20.0).max(80.0);
                 let bottom_stacked = card_inner_w < 360.0;
                 let max_title_chars = ((card_inner_w - 50.0) / 7.2).floor().max(12.0) as usize;

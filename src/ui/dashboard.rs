@@ -1,24 +1,10 @@
 use std::sync::Arc;
-use eframe::egui::{self, Frame, ScrollArea, Ui, Vec2};
+use eframe::egui::{self, Frame, ScrollArea, Ui};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{ActiveTab, MetricStore};
+use crate::ui::components;
 use crate::ui::panels::{AlertsPanel, CpuPanel, DiskPanel, GpuPanel, NetworkPanel, RamPanel, TopProcessesPanel};
-
-/// Two panels side by side with the given widths, or stacked when `widths` is None.
-fn pair(ui: &mut Ui, gap: f32, widths: Option<(f32, f32)>, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    let Some((left_w, right_w)) = widths else {
-        left(ui);
-        ui.add_space(gap);
-        right(ui);
-        return;
-    };
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), left);
-        ui.allocate_ui_with_layout(Vec2::new(right_w, 0.0), egui::Layout::top_down(egui::Align::Min), right);
-    });
-}
 
 /// Arranges the dashboard panels:
 /// Row 1: CPU + RAM | Row 2: GPU (1/3, vertical stack) + Disk (2/3, 2 cols)
@@ -49,12 +35,12 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
 
                 let cpu = CpuPanel::from_store(&store.read());
                 let ram = RamPanel::from_store(&store.read());
-                pair(ui, gap, split(|w| w * 0.62), |ui| cpu.show(ui), |ui| ram.show(ui));
+                components::responsive_pair(ui, gap, split(|w| w * 0.62), |ui| cpu.show(ui), |ui| ram.show(ui));
                 ui.add_space(gap);
 
                 let gpu = GpuPanel::from_store(&store.read());
                 let disk = DiskPanel::from_store(&store.read());
-                pair(ui, gap, split(|w| w / 3.0), |ui| gpu.show(ui), |ui| disk.show(ui));
+                components::responsive_pair(ui, gap, split(|w| w / 3.0), |ui| gpu.show(ui), |ui| disk.show(ui));
                 ui.add_space(gap);
 
                 let network = NetworkPanel::from_store(&store.read());

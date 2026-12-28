@@ -187,6 +187,18 @@ pub fn dual_line_chart(
     });
 }
 
+/// Full-width 0 to 100% area chart with axis labels.
+pub fn percent_chart(ui: &mut Ui, data: &[DataPoint], color: Color32, height: f32) {
+    labeled_area_chart(
+        ui,
+        data,
+        color,
+        Vec2::new(ui.available_width(), height),
+        Some((0.0, 100.0)),
+        ["100%", "50%", "0%"],
+    );
+}
+
 /// Draw a compact filled area sparkline directly inside a given rect (used in sidebar nav).
 pub fn paint_mini_area_in_rect(
     painter: &Painter,
