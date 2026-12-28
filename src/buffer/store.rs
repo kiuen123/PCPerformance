@@ -99,6 +99,8 @@ pub struct MetricStore {
     pub leaks: Vec<crate::leak::LeakSuspect>,
     /// Alerts raised since the app started, newest first, at most `MAX_ALERTS`.
     pub alerts: std::collections::VecDeque<crate::alerts::Alert>,
+    /// Why the history file could not be written or shortened; None while all is well.
+    pub history_error: Option<String>,
     /// Column to sort processes by.
     pub process_sort_column: ProcessSortColumn,
     /// Sort direction (ascending = true).
@@ -222,6 +224,7 @@ impl MetricStore {
             process_action_error: String::new(),
             leaks: Vec::new(),
             alerts: Default::default(),
+            history_error: None,
             process_sort_column: ProcessSortColumn::default(),
             process_sort_ascending: false,
             process_search: String::new(),

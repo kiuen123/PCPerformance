@@ -30,9 +30,16 @@ fn busiest_engine_by_pid(items: &[(String, f64)]) -> HashMap<u32, f32> {
 /// Read every (instance name, value) of a wildcard PDH counter after `PdhCollectQueryData`.
 #[cfg(windows)]
 pub(super) fn read_counter_array(counter: isize) -> Vec<(String, f64)> {
-    use windows::Win32::System::Performance::{
-        PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
-    };
+    read_counter_array_as(counter, windows::Win32::System::Performance::PDH_FMT_DOUBLE)
+}
+
+/// `format` must include `PDH_FMT_DOUBLE`.
+#[cfg(windows)]
+pub(super) fn read_counter_array_as(
+    counter: isize,
+    format: windows::Win32::System::Performance::PDH_FMT,
+) -> Vec<(String, f64)> {
+    use windows::Win32::System::Performance::{PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_MORE_DATA};
 
     let mut result = Vec::new();
     if counter == 0 {
@@ -44,7 +51,7 @@ pub(super) fn read_counter_array(counter: isize) -> Vec<(String, f64)> {
         let mut item_count: u32 = 0;
         let status = PdhGetFormattedCounterArrayW(
             counter,
-            PDH_FMT_DOUBLE,
+            format,
             &mut buf_size,
             &mut item_count,
             None,
@@ -59,7 +66,7 @@ pub(super) fn read_counter_array(counter: isize) -> Vec<(String, f64)> {
         let ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
         let status2 = PdhGetFormattedCounterArrayW(
             counter,
-            PDH_FMT_DOUBLE,
+            format,
             &mut buf_size,
             &mut item_count,
             Some(ptr),

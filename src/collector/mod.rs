@@ -7,6 +7,7 @@ pub mod disk;
 pub mod disk_collector;
 pub mod network;
 pub mod net_proc;
+pub mod path_trust;
 pub mod ports;
 pub mod process;
 pub mod lhm_client;
@@ -30,8 +31,8 @@ use self::gpu::GpuCollector;
 use self::network::NetworkCollector;
 use self::lhm_client::LhmClient;
 
-/// How often history records older than 30 days are dropped.
 const HISTORY_INTERVAL_SECS: u64 = 10;
+/// How often the history file is checked for its size limit.
 const HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Hardware name reduced to lowercase letters and digits, for comparing names across sources.
@@ -102,6 +103,7 @@ pub fn start_collector_thread(
         }
 
         // Initialize stateful collectors
+        let mut cpu_performance = cpu::CpuPerformance::new();
         let mut network_collector = NetworkCollector::new();
         let mut gpu_proc_collector = gpu_proc::GpuProcCollector::new();
         let mut disk_collector = disk_collector::PlatformDiskCollector::new();
@@ -112,8 +114,8 @@ pub fn start_collector_thread(
         let mut disks = sysinfo::Disks::new_with_refreshed_list();
         let mut components = sysinfo::Components::new_with_refreshed_list();
 
-        // Prune local history older than 30 days at startup, then once a day
-        history::prune_old_records();
+        // Limit the history file at startup, then once a day
+        let mut prune_error = history::prune_old_records().err().map(|e| e.to_string());
         let mut last_prune = Instant::now();
 
         let start_time = Instant::now();
@@ -130,10 +132,11 @@ pub fn start_collector_thread(
             // Tier 1: CPU and RAM metrics (every 1s)
             sys.refresh_cpu_usage();
             sys.refresh_memory();
+            let performance_pct = cpu_performance.sample();
             
             {
                 let mut w_store = store.write();
-                cpu::collect_cpu(&sys, &components, &lhm_client, &mut w_store, elapsed_time);
+                cpu::collect_cpu(&sys, &components, &lhm_client, performance_pct, &mut w_store, elapsed_time);
                 memory::collect_memory(&sys, &mut w_store, elapsed_time);
             }
 
@@ -198,7 +201,8 @@ pub fn start_collector_thread(
             // Tier 4: Local history every 10s, memory leak check every minute
             if let Some(list) = procs.filter(|_| history_due) {
                 let record = history::make_record(&store.read(), &list);
-                history::append_record(&record);
+                let error = history::append_record(&record).err().map(|e| e.to_string());
+                store.write().history_error = error.or_else(|| prune_error.clone());
                 lhm_client.save_sensors();
                 if tick.is_multiple_of(60) {
                     let leaks = leak_detector.observe(elapsed_time, &list);
@@ -213,7 +217,7 @@ pub fn start_collector_thread(
             tray::set_status(&store.read());
 
             if last_prune.elapsed() >= HISTORY_PRUNE_INTERVAL {
-                history::prune_old_records();
+                prune_error = history::prune_old_records().err().map(|e| e.to_string());
                 last_prune = Instant::now();
             }
 

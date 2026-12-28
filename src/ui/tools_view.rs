@@ -5,10 +5,10 @@ use eframe::egui::{self, CornerRadius, Frame, RichText, ScrollArea, Ui};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
-use crate::collector::file_lock::{self, LockingProcess};
+use crate::collector::file_lock::{self, LockReport, LockingProcess};
 use crate::collector::system_tools;
 use crate::ui::translation::tr;
-use crate::ui::{poll_job, spawn_job, theme};
+use crate::ui::{poll_job, spawn_job, theme, widgets};
 use crate::utils::{ProcessAction, ProcessTarget, ServiceEntry, StartupEntry};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,7 +35,7 @@ pub struct ToolsViewState {
     lock_checked_path: String,
     lock_results: Vec<LockingProcess>,
     lock_status: String,
-    lock_job: Option<Receiver<Result<Vec<LockingProcess>, String>>>,
+    lock_job: Option<Receiver<Result<LockReport, String>>>,
     startup_entries: Vec<StartupEntry>,
     startup_loaded: bool,
     startup_status: String,
@@ -122,13 +122,9 @@ impl ToolsViewState {
 
     fn poll_jobs(&mut self, lang: AppLanguage) {
         match poll_job(&mut self.lock_job) {
-            Some(Ok(list)) => {
-                self.lock_status = if list.is_empty() {
-                    tr(lang, "file_lock_none").to_string()
-                } else {
-                    format!("{} {}", list.len(), tr(lang, "file_lock_found"))
-                };
-                self.lock_results = list;
+            Some(Ok(report)) => {
+                self.lock_status = lock_status(lang, &report);
+                self.lock_results = report.processes;
             }
             Some(Err(e)) => self.lock_status = e,
             None => {}
@@ -142,6 +138,28 @@ impl ToolsViewState {
             self.services = services;
         }
     }
+}
+
+/// Says how much was checked, so that an incomplete check is not taken for "nothing is locked".
+fn lock_status(lang: AppLanguage, report: &LockReport) -> String {
+    let is_en = lang == AppLanguage::English;
+    let files = report.files_checked;
+    let mut text = if report.processes.is_empty() {
+        tr(lang, "file_lock_none").to_string()
+    } else {
+        format!("{} {}", report.processes.len(), tr(lang, "file_lock_found"))
+    };
+    if files != 1 || !report.complete {
+        text += &if is_en { format!(" Files checked: {files}.") } else { format!(" Số file đã kiểm tra: {files}.") };
+    }
+    if !report.complete {
+        text += if is_en {
+            " The folder was not checked completely: it has too many files, or some could not be read. Try a subfolder or a single file."
+        } else {
+            " Chưa kiểm tra hết thư mục: có quá nhiều file hoặc có mục không đọc được. Hãy thử một thư mục con hoặc một file cụ thể."
+        };
+    }
+    text
 }
 
 /// `sc` returns before the service changed state; wait up to about 10 seconds for it.
@@ -240,24 +258,13 @@ fn render_confirm(
         ),
     };
 
-    let modal = egui::Modal::new(egui::Id::new("tools_confirm")).show(ctx, |ui| {
-        ui.set_max_width(460.0);
-        ui.label(RichText::new(question).color(theme::text_primary(ctx)).strong());
-        ui.add_space(8.0);
-        ui.label(RichText::new(details).color(theme::text_secondary(ctx)));
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            let cancelled = ui.button(if is_en { "Cancel" } else { "Hủy" }).clicked();
-            (ui.button(action_label).clicked(), cancelled)
-        })
-        .inner
-    });
-    let (accepted, cancelled) = modal.inner;
-    if !accepted {
-        if cancelled || modal.should_close() {
+    match widgets::confirm(ctx, "tools_confirm", question, &details, action_label, is_en) {
+        Some(true) => {}
+        Some(false) => {
             state.confirm = None;
+            return;
         }
-        return;
+        None => return,
     }
 
     match state.confirm.take() {

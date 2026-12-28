@@ -13,8 +13,9 @@ A native Windows performance monitor built with Rust and [egui](https://github.c
 
 ## Download
 
-Get `PCPerformance-win-x64.zip` from [Releases](https://github.com/kiuen123/PCPerformance/releases), unpack it and start
-`pc-performance.exe`. Nothing else has to be installed. The program is not signed, so Windows may warn before the first start.
+Get `PCPerformance-win-x64.zip` from [Releases](https://github.com/kiuen123/PCPerformance/releases), unpack it into
+`C:\Program Files` and start `pc-performance.exe`. Nothing else has to be installed. In other folders the app works too, but
+usually without its own sensor readings (see [Sensors](#sensors)). The program is not signed, so Windows may warn before the first start.
 
 ## Build
 
@@ -32,6 +33,9 @@ The app is `target/release/pc-performance.exe`. To move it elsewhere, copy the c
 
 If LibreHardwareMonitor is running with its Remote Web Server on port 8085, the app reads from it.
 Otherwise it starts the bundled helper, and it switches between the two by itself.
+
+The helper runs with administrator rights, so it is only started from a folder that nobody without those rights can change,
+such as `C:\Program Files`. This also applies to your own builds. LibreHardwareMonitor's web server works from any folder.
 
 The app asks for administrator rights at startup, which most sensors, services and process actions
 need, and network use per process. If you decline, everything else still works.
