@@ -21,7 +21,7 @@ pub fn run_system_tool(program: &str, args: &[&str]) -> std::io::Result<Output> 
 }
 
 #[cfg(windows)]
-fn system_dir() -> PathBuf {
+pub fn system_dir() -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = [0u16; 260];
     let len = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
@@ -32,7 +32,7 @@ fn system_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn system_dir() -> PathBuf {
+pub fn system_dir() -> PathBuf {
     PathBuf::new()
 }
 

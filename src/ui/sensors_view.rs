@@ -29,7 +29,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                     SensorSource::ExternalWeb => tr(lang, "sensors_src_ext_web"),
                     SensorSource::ExternalNoWeb => tr(lang, "sensors_src_ext_noweb"),
                     SensorSource::Helper => tr(lang, "sensors_src_helper"),
-                    SensorSource::None => tr(lang, "sensors_subtitle"),
+                    SensorSource::HelperBlocked | SensorSource::None => tr(lang, "sensors_subtitle"),
                 };
                 ui.label(
                     RichText::new(source_text)
@@ -45,10 +45,10 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                     || snap.battery.is_some();
 
                 if !has_any {
-                    let empty_key = if snap.source == SensorSource::ExternalNoWeb {
-                        "sensors_src_ext_noweb"
-                    } else {
-                        "sensors_empty"
+                    let empty_key = match snap.source {
+                        SensorSource::ExternalNoWeb => "sensors_src_ext_noweb",
+                        SensorSource::HelperBlocked => "sensors_blocked",
+                        _ => "sensors_empty",
                     };
                     widgets::card(ui, &ctx, |ui| {
                         ui.label(

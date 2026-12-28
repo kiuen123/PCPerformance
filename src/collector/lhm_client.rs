@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::buffer::history;
-use crate::collector::system_tools;
+use crate::collector::{path_trust, system_tools};
 
 const LHM_WEB_ADDR: &str = "127.0.0.1:8085";
 /// Readings older than this are treated as missing rather than shown as current.
@@ -29,6 +29,8 @@ pub enum SensorSource {
     ExternalNoWeb,
     /// Using bundled lhm_helper.exe.
     Helper,
+    /// The bundled helper was not started: users without admin rights could have replaced it.
+    HelperBlocked,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -709,7 +711,9 @@ fn is_standalone_lhm_running() -> bool {
 #[derive(Default)]
 struct Helper {
     child: Option<(Child, thread::JoinHandle<()>)>,
+    /// Last start, or last time the computer woke up.
     started: Option<Instant>,
+    last_check: Option<Instant>,
     /// Set on exit so the supervisor cannot start another one afterwards.
     shut_down: bool,
 }
@@ -726,10 +730,15 @@ impl Helper {
 
     /// Keep one working helper running: start it, and replace it if it died or went silent.
     fn ensure_running(&mut self, shared: &Arc<SharedState>) {
+        // This runs every second. After a long gap the computer was asleep, and so was the helper.
+        let slept = self.last_check.replace(Instant::now()).is_some_and(|t| t.elapsed() > HELPER_RESTART_DELAY);
+        if slept && self.child.is_some() {
+            self.started = Some(Instant::now());
+        }
         let age = self.started.map(|t| t.elapsed());
         if let Some((child, _)) = &mut self.child {
             let exited = !matches!(child.try_wait(), Ok(None));
-            let silent = !shared.is_live() && age.is_some_and(|a| a > HELPER_SILENCE_LIMIT);
+            let silent = is_silent(age, shared.state.read().updated.map(|t| t.elapsed()));
             if !exited && !silent {
                 return;
             }
@@ -738,15 +747,40 @@ impl Helper {
         if self.shut_down || age.is_some_and(|a| a < HELPER_RESTART_DELAY) {
             return;
         }
-        let Some(exe) = find_helper() else {
-            return;
-        };
         self.started = Some(Instant::now());
-        self.child = spawn_helper(&exe, shared);
+        match find_helper() {
+            HelperExe::Usable(exe) => self.child = spawn_helper(&exe, shared),
+            HelperExe::Unsafe => shared.set_source_without_data(SensorSource::HelperBlocked),
+            HelperExe::Missing => {}
+        }
     }
 }
 
-fn find_helper() -> Option<PathBuf> {
+/// Whether the helper sent nothing for too long, counted from its last line or else from its start.
+fn is_silent(since_start: Option<Duration>, since_reading: Option<Duration>) -> bool {
+    since_start.is_some_and(|start| since_reading.map_or(start, |r| r.min(start)) > HELPER_SILENCE_LIMIT)
+}
+
+enum HelperExe {
+    Usable(PathBuf),
+    /// Found, but in a folder that users without admin rights can change.
+    Unsafe,
+    Missing,
+}
+
+fn find_helper() -> HelperExe {
+    let mut found = helper_candidates().unwrap_or_default().into_iter().filter(|p| p.exists()).peekable();
+    if found.peek().is_none() {
+        return HelperExe::Missing;
+    }
+    // The resolved path is the one that was checked, so it is also the one to start.
+    found
+        .filter_map(|p| path_trust::resolve_local(&p))
+        .find(|p| p.parent().is_some_and(path_trust::is_admin_only))
+        .map_or(HelperExe::Unsafe, HelperExe::Usable)
+}
+
+fn helper_candidates() -> Option<Vec<PathBuf>> {
     // Only places next to this executable: the helper runs with this app's admin rights, so it
     // must never be picked up from the current directory.
     let exe = std::env::current_exe().ok()?;
@@ -757,7 +791,7 @@ fn find_helper() -> Option<PathBuf> {
     if let Some(target) = exe_dir.parent().filter(|p| p.ends_with("target")) {
         candidates.extend(target.parent().map(|repo| repo.join(&bundled)));
     }
-    candidates.into_iter().find(|p| p.exists())
+    Some(candidates)
 }
 
 fn spawn_helper(exe: &Path, shared: &Arc<SharedState>) -> Option<(Child, thread::JoinHandle<()>)> {
@@ -768,6 +802,15 @@ fn spawn_helper(exe: &Path, shared: &Arc<SharedState>) -> Option<(Child, thread:
     // The helper exits when its stdin closes, so it cannot outlive this app even after a crash.
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     cmd.current_dir(exe.parent()?);
+    // Any program of the user can set the user's environment variables. These make .NET load other
+    // files, and PATH is searched for DLLs, so neither may reach a process with admin rights.
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_uppercase();
+        if ["DOTNET_", "CORECLR_", "COR_", "COMPLUS_"].iter().any(|prefix| upper.starts_with(prefix)) {
+            cmd.env_remove(&name);
+        }
+    }
+    cmd.env("PATH", system_tools::system_dir());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -887,7 +930,7 @@ impl LhmClient {
         let state = self.shared.state.read();
         match state.snapshot.source {
             _ if state.is_live() => state.snapshot.clone(),
-            SensorSource::ExternalNoWeb => LhmSnapshot { source: SensorSource::ExternalNoWeb, ..Default::default() },
+            source @ (SensorSource::ExternalNoWeb | SensorSource::HelperBlocked) => LhmSnapshot { source, ..Default::default() },
             _ => LhmSnapshot::default(),
         }
     }
@@ -997,6 +1040,23 @@ mod tests {
         assert_eq!(life(json!([used])), Some(4.0));
         assert_eq!(life(json!([used, sensor("Life", "93,0 %", "Level")])), Some(93.0));
         assert_eq!(life(json!([sensor("Life", "93,0 %", "Level"), used])), Some(93.0));
+    }
+
+    #[test]
+    fn helper_silence_counts_from_its_last_line() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert!(!is_silent(secs(3600), secs(6)), "one slow reading");
+        assert!(is_silent(secs(3600), secs(31)));
+        assert!(!is_silent(secs(5), secs(600)), "just started; the reading is from another source");
+        assert!(!is_silent(secs(29), None));
+        assert!(is_silent(secs(31), None));
+    }
+
+    #[test]
+    fn blocked_helper_is_reported() {
+        let client = LhmClient { shared: Arc::default(), helper: Arc::default() };
+        client.shared.set_source_without_data(SensorSource::HelperBlocked);
+        assert_eq!(client.get_snapshot().source, SensorSource::HelperBlocked);
     }
 
     #[test]

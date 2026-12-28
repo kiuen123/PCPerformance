@@ -57,11 +57,71 @@ fn get_cpu_temperature(
     get_cpu_temp_from_sysinfo(components)
 }
 
+/// Current CPU speed in percent of the nominal frequency, above 100 while boosting. This is what
+/// Task Manager bases its speed on.
+#[cfg(windows)]
+pub struct CpuPerformance {
+    query: isize,
+    counter: isize,
+}
+
+#[cfg(windows)]
+impl CpuPerformance {
+    pub fn new() -> Self {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::System::Performance::{PdhAddEnglishCounterW, PdhCollectQueryData, PdhOpenQueryW};
+
+        let (mut query, mut counter) = (0isize, 0isize);
+        unsafe {
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) == 0 {
+                if PdhAddEnglishCounterW(query, w!(r"\Processor Information(_Total)\% Processor Performance"), 0, &mut counter) != 0 {
+                    counter = 0;
+                }
+                PdhCollectQueryData(query); // the counter needs two samples
+            }
+        }
+        Self { query, counter }
+    }
+
+    /// Average since the previous call.
+    pub fn sample(&mut self) -> Option<f64> {
+        use windows::Win32::System::Performance::{PdhCollectQueryData, PDH_FMT, PDH_FMT_DOUBLE};
+
+        // Missing in the `windows` crate. Without it PDH cuts everything off at 100 %.
+        const PDH_FMT_NOCAP100: u32 = 0x8000;
+
+        if self.counter == 0 || unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+        let format = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100);
+        super::gpu_proc::read_counter_array_as(self.counter, format).first().map(|(_, pct)| *pct).filter(|pct| *pct > 0.0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CpuPerformance {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe { windows::Win32::System::Performance::PdhCloseQuery(self.query) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct CpuPerformance;
+
+#[cfg(not(windows))]
+impl CpuPerformance {
+    pub fn new() -> Self { Self }
+    pub fn sample(&mut self) -> Option<f64> { None }
+}
+
 /// Collect CPU metrics: total usage, per-core usage, and average frequency.
 pub fn collect_cpu(
     sys: &sysinfo::System,
     components: &sysinfo::Components,
     lhm_client: &crate::collector::lhm_client::LhmClient,
+    performance_pct: Option<f64>,
     store: &mut MetricStore,
     time: f64,
 ) {
@@ -83,13 +143,14 @@ pub fn collect_cpu(
         }
     }
     
-    // 3. CPU Frequency: prefer Libre Hardware Monitor sensor, fallback to sysinfo average
+    // 3. CPU Frequency: prefer the Libre Hardware Monitor sensor. sysinfo only knows the nominal
+    //    frequency, which never changes, so it is scaled by the measured performance.
     if let Some(lhm_clock) = lhm_client.get_cpu_clock() {
         store.cpu_frequency.push(DataPoint::new(time, lhm_clock));
     } else if !cpus.is_empty() {
         let total_freq: u64 = cpus.iter().map(|cpu| cpu.frequency()).sum();
         let avg_freq = total_freq as f64 / cpus.len() as f64;
-        store.cpu_frequency.push(DataPoint::new(time, avg_freq));
+        store.cpu_frequency.push(DataPoint::new(time, avg_freq * performance_pct.unwrap_or(100.0) / 100.0));
     }
 
     // 4. CPU Temperature via LHM Client & Fallbacks
@@ -136,4 +197,19 @@ pub fn collect_cpu_info(sys: &sysinfo::System) -> (String, usize, usize, u64) {
     }
     
     (cpu_name, physical_cores, logical_threads, base_freq)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn performance_is_a_plausible_percentage() {
+        let mut performance = CpuPerformance::new();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // None is allowed: performance counters can be broken or missing in a virtual machine.
+        let pct = performance.sample();
+        println!("{pct:?}");
+        assert!(pct.is_none_or(|p| (1.0..1000.0).contains(&p)), "{pct:?}");
+    }
 }

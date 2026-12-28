@@ -8,6 +8,77 @@ pub struct LockingProcess {
     pub start_time: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct LockReport {
+    pub processes: Vec<LockingProcess>,
+    pub files_checked: usize,
+    pub complete: bool,
+}
+
+#[cfg(windows)]
+const MAX_FILES: usize = 5000;
+#[cfg(windows)]
+const RM_FIRST_BATCH_SIZE: usize = 50;
+#[cfg(windows)]
+const RM_BATCH_SIZE: usize = 500;
+/// No further batch is started after this long; files used by many programs take seconds each.
+#[cfg(windows)]
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Collect files under `root` in breadth-first order without following symlinks/junctions.
+/// Returns `(files, complete)` where `complete` is false if more files remain past `max`
+/// or if any subdirectory or entry could not be read.
+#[cfg(windows)]
+fn collect_files(root: &std::path::Path, max: usize) -> std::io::Result<(Vec<std::path::PathBuf>, bool)> {
+    use std::collections::VecDeque;
+
+    let mut files = Vec::new();
+    let mut complete = true;
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+
+    while let Some(dir) = queue.pop_front() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == root => return Err(e),
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                if files.len() >= max {
+                    return Ok((files, false));
+                }
+                files.push(entry.path());
+            } else if ft.is_dir() {
+                queue.push_back(entry.path());
+            }
+        }
+    }
+
+    Ok((files, complete))
+}
+
 /// Convert a FILETIME (100 ns ticks since 1601) to whole seconds since the Unix epoch.
 #[cfg(windows)]
 pub fn filetime_to_unix_secs(low: u32, high: u32) -> u64 {
@@ -18,10 +89,63 @@ pub fn filetime_to_unix_secs(low: u32, high: u32) -> u64 {
 
 /// `is_en` selects the language (English or Vietnamese) of the returned texts.
 #[cfg(windows)]
-pub fn find_locking_processes(path: &str, is_en: bool) -> Result<Vec<LockingProcess>, String> {
+pub fn find_locking_processes(path: &str, is_en: bool) -> Result<LockReport, String> {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(if is_en { "Empty path" } else { "Đường dẫn trống" }.to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.exists() {
+        return Err(if is_en { "File or folder does not exist" } else { "File hoặc thư mục không tồn tại" }.to_string());
+    }
+
+    // Restart Manager only knows files, so a folder is checked through the files in it.
+    let (files, mut complete) = if p.is_dir() {
+        collect_files(p, MAX_FILES).map_err(|e| {
+            format!("{}: {}", if is_en { "Cannot read folder" } else { "Không đọc được thư mục" }, e)
+        })?
+    } else {
+        (vec![p.to_path_buf()], true)
+    };
+
+    // One session per batch: Restart Manager fails as a whole for some system files, and then only
+    // that batch is lost. The first one is small, because in folders such as System32 large ones fail.
+    let mut processes: Vec<LockingProcess> = Vec::new();
+    let mut files_checked = 0;
+    let mut error = None;
+    let start = std::time::Instant::now();
+    let (first, rest) = files.split_at(files.len().min(RM_FIRST_BATCH_SIZE));
+    for batch in first.chunks(RM_FIRST_BATCH_SIZE).chain(rest.chunks(RM_BATCH_SIZE)) {
+        if start.elapsed() > MAX_TIME {
+            complete = false;
+            break;
+        }
+        match query_batch(batch, is_en) {
+            Ok(found) => {
+                files_checked += batch.len();
+                for process in found {
+                    if !processes.iter().any(|p| (p.pid, p.start_time) == (process.pid, process.start_time)) {
+                        processes.push(process);
+                    }
+                }
+            }
+            Err(e) => {
+                complete = false;
+                error = Some(e);
+            }
+        }
+    }
+    match error {
+        Some(e) if files_checked == 0 => Err(e),
+        _ => Ok(LockReport { processes, files_checked, complete }),
+    }
+}
+
+/// Ask Restart Manager which processes use any of `files`.
+#[cfg(windows)]
+fn query_batch(files: &[std::path::PathBuf], is_en: bool) -> Result<Vec<LockingProcess>, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
 
     const CCH_RM_SESSION_KEY: usize = 32;
     const CCH_RM_MAX_APP_NAME: usize = 255;
@@ -80,31 +204,7 @@ pub fn find_locking_processes(path: &str, is_en: bool) -> Result<Vec<LockingProc
         ) -> u32;
     }
 
-    let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return Err(if is_en { "Empty path" } else { "Đường dẫn trống" }.to_string());
-    }
-    if !Path::new(trimmed).exists() {
-        return Err(if is_en { "File or folder does not exist" } else { "File hoặc thư mục không tồn tại" }.to_string());
-    }
-
-    // Restart Manager works directly on files; for folders we check up to 50 direct child files.
-    let mut wide_files: Vec<Vec<u16>> = Vec::new();
-    let p = Path::new(trimmed);
-    if p.is_file() {
-        wide_files.push(p.as_os_str().encode_wide().chain(Some(0)).collect());
-    } else if p.is_dir() {
-        let entries = std::fs::read_dir(p).map_err(|e| {
-            format!("{}: {}", if is_en { "Cannot read folder" } else { "Không đọc được thư mục" }, e)
-        })?;
-        for ep in entries.flatten().map(|e| e.path()).filter(|ep| ep.is_file()).take(50) {
-            wide_files.push(ep.as_os_str().encode_wide().chain(Some(0)).collect());
-        }
-        if wide_files.is_empty() {
-            return Ok(Vec::new());
-        }
-    }
-
+    let wide_files: Vec<Vec<u16>> = files.iter().map(|f| f.as_os_str().encode_wide().chain(Some(0)).collect()).collect();
     let ptrs: Vec<*const u16> = wide_files.iter().map(|v| v.as_ptr()).collect();
 
     unsafe {
@@ -187,7 +287,7 @@ pub fn find_locking_processes(path: &str, is_en: bool) -> Result<Vec<LockingProc
 }
 
 #[cfg(not(windows))]
-pub fn find_locking_processes(_path: &str, is_en: bool) -> Result<Vec<LockingProcess>, String> {
+pub fn find_locking_processes(_path: &str, is_en: bool) -> Result<LockReport, String> {
     Err(if is_en {
         "File lock detection is only supported on Windows"
     } else {
@@ -215,7 +315,67 @@ mod tests {
         let found = find_locking_processes(&path.to_string_lossy(), true);
         drop(file);
         let _ = std::fs::remove_file(&path);
-        let me = found.unwrap().into_iter().find(|p| p.pid == std::process::id()).unwrap();
+        let report = found.unwrap();
+        assert_eq!(report.files_checked, 1);
+        assert!(report.complete);
+        let me = report.processes.into_iter().find(|p| p.pid == std::process::id()).unwrap();
         assert!(me.start_time > 1_700_000_000);
+    }
+
+    #[test]
+    fn finds_locked_file_in_nested_subdir() {
+        let root = std::env::temp_dir().join(format!("pcperf_lock_dir_{}", std::process::id()));
+        let nested = root.join("sub1").join("sub2");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&nested).unwrap();
+        let locked = nested.join("locked.tmp");
+        let file = std::fs::File::create(&locked).unwrap();
+        let found = find_locking_processes(&root.to_string_lossy(), true);
+        drop(file);
+        let _ = std::fs::remove_dir_all(&root);
+        let report = found.unwrap();
+        assert_eq!(report.files_checked, 1);
+        assert!(report.complete);
+        let me = report.processes.into_iter().find(|p| p.pid == std::process::id()).unwrap();
+        assert!(me.start_time > 1_700_000_000);
+    }
+
+    #[test]
+    fn collect_files_respects_limit_and_bfs_order() {
+        let root = std::env::temp_dir().join(format!("pcperf_collect_{}", std::process::id()));
+        let sub = root.join("a").join("b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let root_file = root.join("root.txt");
+        let sub1_file = root.join("a").join("s1.txt");
+        let sub2_file = sub.join("s2.txt");
+        std::fs::File::create(&root_file).unwrap();
+        std::fs::File::create(&sub1_file).unwrap();
+        std::fs::File::create(&sub2_file).unwrap();
+
+        let (exact_files, exact_complete) = collect_files(&root, 3).unwrap();
+        assert_eq!(exact_files.len(), 3);
+        assert!(exact_complete);
+        assert_eq!(exact_files[0], root_file);
+        assert_eq!(exact_files[1], sub1_file);
+        assert_eq!(exact_files[2], sub2_file);
+
+        let (limited_files, limited_complete) = collect_files(&root, 2).unwrap();
+        assert_eq!(limited_files.len(), 2);
+        assert!(!limited_complete);
+        assert_eq!(limited_files[0], root_file);
+        assert_eq!(limited_files[1], sub1_file);
+
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let (empty_files, empty_complete) = collect_files(&empty_dir, 5).unwrap();
+        assert!(empty_files.is_empty());
+        assert!(empty_complete);
+        let (exact_with_empty, exact_with_empty_complete) = collect_files(&root, 3).unwrap();
+        assert_eq!(exact_with_empty.len(), 3);
+        assert!(exact_with_empty_complete);
+        assert!(collect_files(&root.join("missing"), 5).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

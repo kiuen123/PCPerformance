@@ -4,8 +4,8 @@ use eframe::egui::{self, CornerRadius, Frame, RichText, ScrollArea, Ui};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore, ProcessSortColumn};
-use crate::collector::system_tools;
-use crate::ui::theme;
+use crate::collector::{process, system_tools};
+use crate::ui::{theme, widgets};
 use crate::ui::translation::tr;
 use crate::utils::{format_bytes, format_throughput, NetworkUnit, ProcessAction, ProcessInfo, ProcessPriority, ProcessTarget};
 
@@ -66,6 +66,50 @@ fn build_tree_order(procs: &[ProcessInfo], order: &[usize]) -> Vec<(usize, usize
         }
     }
     out
+}
+
+/// A process the user wants to end, until they confirm it.
+#[derive(Clone)]
+struct EndRequest {
+    target: ProcessTarget,
+    name: String,
+    tree: bool,
+}
+
+fn end_request_id() -> egui::Id {
+    egui::Id::new("process_end_request")
+}
+
+/// Ask before ending a process or a process tree.
+fn confirm_end(ctx: &egui::Context, store: &RwLock<MetricStore>, processes: &[ProcessInfo], lang: AppLanguage) {
+    let Some(request) = ctx.data(|d| d.get_temp::<EndRequest>(end_request_id())) else { return };
+    let is_en = lang == AppLanguage::English;
+    let mut details = format!("{} (PID {})", request.name, request.target.pid);
+    let (question, action_label) = if request.tree {
+        let list: Vec<_> = processes.iter().map(|p| (p.pid, p.parent_pid, p.start_time)).collect();
+        let count = process::tree_kill_order(&list, request.target.pid).into_iter().filter(|pid| *pid != std::process::id()).count();
+        details += &if is_en { format!("\nProcesses that will be ended: {count}") } else { format!("\nSố tiến trình sẽ bị kết thúc: {count}") };
+        (
+            if is_en { "End this process and everything it started? Unsaved data will be lost." } else { "Kết thúc tiến trình này và mọi tiến trình do nó mở? Dữ liệu chưa lưu sẽ bị mất." },
+            tr(lang, "end_tree"),
+        )
+    } else {
+        (
+            if is_en { "End this process? Unsaved data will be lost." } else { "Kết thúc tiến trình này? Dữ liệu chưa lưu sẽ bị mất." },
+            tr(lang, "end_task"),
+        )
+    };
+    let Some(accepted) = widgets::confirm(ctx, "process_confirm", question, &details, action_label, is_en) else { return };
+    ctx.data_mut(|d| d.remove::<EndRequest>(end_request_id()));
+    if accepted {
+        let mut w_store = store.write();
+        w_store.process_action_error.clear();
+        w_store.pending_process_actions.push(if request.tree {
+            ProcessAction::KillTree(request.target)
+        } else {
+            ProcessAction::Kill(request.target)
+        });
+    }
 }
 
 /// Render the Process list tab with search, tree view, virtual scrolling, and actions.
@@ -317,13 +361,12 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         resp.context_menu(|ui| {
                             ui.label(RichText::new(format!("{} (PID {})", p.name, p.pid)).strong());
                             ui.separator();
-                            if ui.button(tr(lang, "end_task")).clicked() {
-                                queued_action = Some(ProcessAction::Kill(target));
-                                ui.close_menu();
-                            }
-                            if ui.button(tr(lang, "end_tree")).clicked() {
-                                queued_action = Some(ProcessAction::KillTree(target));
-                                ui.close_menu();
+                            for (key, tree) in [("end_task", false), ("end_tree", true)] {
+                                if ui.button(tr(lang, key)).clicked() {
+                                    let request = EndRequest { target, name: p.name.clone(), tree };
+                                    ui.data_mut(|d| d.insert_temp(end_request_id(), request));
+                                    ui.close_menu();
+                                }
                             }
                             ui.menu_button(tr(lang, "priority"), |ui| {
                                 for (label, prio) in [
@@ -358,6 +401,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 }
             });
         });
+
+    confirm_end(ui.ctx(), store, &processes, lang);
 }
 
 #[cfg(test)]
@@ -442,6 +487,13 @@ mod tests {
         assert_eq!(find(&texts, "p30").y, row.y, "p30 should now be in the clicked row");
         find(&texts, "p10 (PID 10)");
 
+        for events in click(find(&texts, tr(AppLanguage::English, "end_task")), egui::PointerButton::Primary) {
+            frame(&ctx, &store, events);
+        }
+        assert!(store.read().pending_process_actions.is_empty(), "nothing may end before the user confirms");
+        frame(&ctx, &store, vec![]);
+        let texts = frame(&ctx, &store, vec![]);
+        find(&texts, "End this process? Unsaved data will be lost.");
         for events in click(find(&texts, tr(AppLanguage::English, "end_task")), egui::PointerButton::Primary) {
             frame(&ctx, &store, events);
         }

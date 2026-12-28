@@ -17,6 +17,21 @@ pub struct TaskmgrState {
     status: String,
     /// Pending check or toggle: the current state and, for a toggle, its message.
     pending: Option<Receiver<(bool, String)>>,
+    /// The user is being asked whether to replace Task Manager.
+    confirming: bool,
+}
+
+impl TaskmgrState {
+    fn start_toggle(&mut self, ctx: &egui::Context, active: bool, is_en: bool) {
+        self.pending = Some(spawn_job(ctx, move || {
+            let status = match system_tools::set_replace_taskmgr(!active) {
+                Ok(()) if active => if is_en { "Disabled" } else { "Đã tắt" }.to_string(),
+                Ok(()) => if is_en { "Enabled" } else { "Đã bật" }.to_string(),
+                Err(e) => format!("{}: {}", if is_en { "Failed" } else { "Thất bại" }, e),
+            };
+            (system_tools::is_replacing_taskmgr(), status)
+        }));
+    }
 }
 
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut TaskmgrState) {
@@ -33,6 +48,26 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
     }
     if taskmgr.active.is_none() && taskmgr.pending.is_none() {
         taskmgr.pending = Some(spawn_job(&ctx, || (system_tools::is_replacing_taskmgr(), String::new())));
+    }
+
+    if taskmgr.confirming {
+        let (question, details) = if is_en {
+            (
+                "Replace Windows Task Manager with this app?",
+                "Ctrl+Shift+Esc will open this app for every user of this PC. Turn this off again before you delete the app, or Task Manager will no longer open.",
+            )
+        } else {
+            (
+                "Thay Task Manager của Windows bằng ứng dụng này?",
+                "Ctrl+Shift+Esc sẽ mở ứng dụng này với mọi người dùng trên máy. Hãy tắt tùy chọn này trước khi xóa ứng dụng, nếu không Task Manager sẽ không mở được nữa.",
+            )
+        };
+        if let Some(accepted) = widgets::confirm(&ctx, "taskmgr_confirm", question, details, tr(current_lang, "replace_taskmgr_enable"), is_en) {
+            taskmgr.confirming = false;
+            if accepted {
+                taskmgr.start_toggle(&ctx, false, is_en);
+            }
+        }
     }
 
     Frame::NONE
@@ -181,14 +216,12 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
                                 tr(current_lang, "replace_taskmgr_enable")
                             };
                             if ui.add_enabled(taskmgr.pending.is_none(), egui::Button::new(btn_label)).clicked() {
-                                taskmgr.pending = Some(spawn_job(&ctx, move || {
-                                    let status = match system_tools::set_replace_taskmgr(!active) {
-                                        Ok(()) if active => if is_en { "Disabled" } else { "Đã tắt" }.to_string(),
-                                        Ok(()) => if is_en { "Enabled" } else { "Đã bật" }.to_string(),
-                                        Err(e) => format!("{}: {}", if is_en { "Failed" } else { "Thất bại" }, e),
-                                    };
-                                    (system_tools::is_replacing_taskmgr(), status)
-                                }));
+                                // Going back to the Windows Task Manager needs no question
+                                if active {
+                                    taskmgr.start_toggle(&ctx, active, is_en);
+                                } else {
+                                    taskmgr.confirming = true;
+                                }
                             }
                         },
                     );
@@ -341,4 +374,29 @@ fn setting_row(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_task_manager_asks_first() {
+        let store = Arc::new(RwLock::new(MetricStore::new()));
+        store.write().language = AppLanguage::English;
+        let mut state = TaskmgrState { active: Some(false), confirming: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| render(ui, &store, &mut state));
+            });
+            texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect();
+        }
+        assert!(texts.iter().any(|t| t.contains("Turn this off again before you delete the app")), "{texts:?}");
+        assert!(state.confirming && state.pending.is_none(), "nothing may change before the answer");
+    }
 }

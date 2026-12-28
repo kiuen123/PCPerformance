@@ -58,7 +58,7 @@ fn kill(p: &Process) -> Result<(), String> {
 /// PIDs of `root` and its descendants, children before parents.
 /// `procs` holds (pid, parent pid, start time). Windows keeps a dead parent's PID, which may since
 /// have been reused, so a child only counts if it did not start before its parent.
-fn tree_kill_order(procs: &[(u32, Option<u32>, u64)], root: u32) -> Vec<u32> {
+pub fn tree_kill_order(procs: &[(u32, Option<u32>, u64)], root: u32) -> Vec<u32> {
     let started: HashMap<u32, u64> = procs.iter().map(|&(pid, _, start)| (pid, start)).collect();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for &(pid, parent, start) in procs {

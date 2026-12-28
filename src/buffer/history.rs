@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,13 @@ use super::store::MetricStore;
 use super::RingBuffer;
 use crate::utils::{DataPoint, ProcessInfo};
 
-const MAX_AGE_SECS: i64 = 30 * 24 * 3600; // 30 days retention
+const MAX_AGE_SECS: i64 = 30 * 24 * 3600; // older records are not shown
+/// 30 days of uninterrupted use, at one record every 10 seconds.
+const MAX_RECORDS: usize = 30 * 24 * 360;
+/// One more day, so the file is not rewritten every time.
+const PRUNE_SLACK: usize = 24 * 360;
+/// Records further ahead than this were written while the clock was wrong.
+const MAX_CLOCK_SKEW_SECS: i64 = 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TopProcessSnap {
@@ -205,17 +211,27 @@ pub fn history_file_path() -> PathBuf {
     }
 }
 
-pub fn append_record(record: &HistoryRecord) {
-    let _ = append_to(&history_file_path(), record);
+pub fn append_record(record: &HistoryRecord) -> io::Result<()> {
+    append_to(&history_file_path(), record)
 }
 
 fn append_to(path: &Path, record: &HistoryRecord) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
-    OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+    // A write cut short by a full drive or a power failure leaves half a line behind.
+    if file.metadata()?.len() > 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+    }
+    file.write_all(line.as_bytes())
 }
 
 pub fn load_recent_records(max_age_secs: i64) -> Vec<HistoryRecord> {
@@ -224,50 +240,53 @@ pub fn load_recent_records(max_age_secs: i64) -> Vec<HistoryRecord> {
         Err(_) => return Vec::new(),
     };
 
-    let cutoff = Utc::now().timestamp() - max_age_secs.min(MAX_AGE_SECS);
+    let now = Utc::now().timestamp();
+    let wanted = now - max_age_secs.min(MAX_AGE_SECS)..=now + MAX_CLOCK_SKEW_SECS;
     BufReader::new(file)
         .split(b'\n')
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_slice::<HistoryRecord>(&line).ok())
-        .filter(|rec| rec.ts >= cutoff)
+        .filter(|rec| wanted.contains(&rec.ts))
         .collect()
 }
 
-/// Prune records older than 30 days on startup so the file stays bounded.
-pub fn prune_old_records() {
-    let _ = prune_file(&history_file_path(), Utc::now().timestamp() - MAX_AGE_SECS);
+/// Limit the size of the history file. The limit is a number of records and not an age: with a clock
+/// that is wrong for a while, every record could look expired and the whole history would be lost.
+/// Records older than 30 days are never loaded, even while they are still in the file.
+pub fn prune_old_records() -> io::Result<()> {
+    match prune_file(&history_file_path(), MAX_RECORDS, PRUNE_SLACK) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
-/// Drop records older than `cutoff`. On any error the original file stays as it was.
-fn prune_file(path: &Path, cutoff: i64) -> io::Result<()> {
-    let mut has_expired = false;
+/// Keep the newest `max` lines once there are more than `max + slack`. On any error the original
+/// file stays as it was.
+fn prune_file(path: &Path, max: usize, slack: usize) -> io::Result<()> {
+    let mut count = 0;
     for line in BufReader::new(fs::File::open(path)?).split(b'\n') {
-        if serde_json::from_slice::<HistoryRecord>(&line?).is_ok_and(|rec| rec.ts < cutoff) {
-            has_expired = true;
-            break;
-        }
+        line?;
+        count += 1;
     }
-    if !has_expired {
+    if count <= max + slack {
         return Ok(());
     }
 
     let tmp = path.with_extension("tmp");
-    let result = write_fresh_records(path, &tmp, cutoff).and_then(|()| fs::rename(&tmp, path));
+    let result = write_newest_lines(path, &tmp, count - max).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
 }
 
-fn write_fresh_records(path: &Path, tmp: &Path, cutoff: i64) -> io::Result<()> {
+fn write_newest_lines(path: &Path, tmp: &Path, skip: usize) -> io::Result<()> {
     let reader = BufReader::new(fs::File::open(path)?);
     let mut writer = BufWriter::new(fs::File::create(tmp)?);
-    for line in reader.split(b'\n') {
+    for line in reader.split(b'\n').skip(skip) {
         let mut line = line?;
-        if serde_json::from_slice::<HistoryRecord>(&line).is_ok_and(|rec| rec.ts >= cutoff) {
-            line.push(b'\n');
-            writer.write_all(&line)?;
-        }
+        line.push(b'\n');
+        writer.write_all(&line)?;
     }
     writer.flush()?;
     writer.get_ref().sync_all()
@@ -276,8 +295,6 @@ fn write_fresh_records(path: &Path, tmp: &Path, cutoff: i64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const CUTOFF: i64 = 1_000;
 
     /// Unique directory per test, removed again on drop.
     struct TestDir(PathBuf);
@@ -323,30 +340,20 @@ mod tests {
     }
 
     #[test]
-    fn prune_drops_expired_and_keeps_fresh() {
+    fn prune_keeps_the_newest_records_whatever_the_clock_says() {
         let dir = TestDir::new("prune");
         let path = dir.file();
-        for ts in [1, CUTOFF - 1, CUTOFF, CUTOFF + 5] {
+        for ts in [5, 1, 9_999_999_999, 2] {
             append(&path, ts);
         }
-        prune_file(&path, CUTOFF).unwrap();
-        assert_eq!(timestamps(&path), [CUTOFF, CUTOFF + 5]);
-        assert!(!path.with_extension("tmp").exists());
-    }
-
-    #[test]
-    fn prune_leaves_file_without_expired_rows_alone() {
-        let dir = TestDir::new("fresh");
-        let path = dir.file();
-        append(&path, CUTOFF + 1);
-        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"not json\n").unwrap();
         let before = fs::read(&path).unwrap();
-        prune_file(&path, CUTOFF).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), before);
+        prune_file(&path, 3, 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before, "within the slack");
 
-        fs::write(&path, b"garbage\n\xff\xfe\n").unwrap();
-        prune_file(&path, CUTOFF).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"garbage\n\xff\xfe\n");
+        append(&path, 3);
+        prune_file(&path, 3, 1).unwrap();
+        assert_eq!(timestamps(&path), [9_999_999_999, 2, 3]);
+        assert!(!path.with_extension("tmp").exists());
     }
 
     #[test]
@@ -354,11 +361,23 @@ mod tests {
         let dir = TestDir::new("failure");
         let path = dir.file();
         append(&path, 1);
-        append(&path, CUTOFF + 1);
+        append(&path, 2);
         let before = fs::read(&path).unwrap();
         fs::create_dir(path.with_extension("tmp")).unwrap();
-        assert!(prune_file(&path, CUTOFF).is_err());
+        assert!(prune_file(&path, 1, 0).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn half_a_line_does_not_spoil_the_next_record() {
+        let dir = TestDir::new("torn");
+        let path = dir.file();
+        append(&path, 1);
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"ts\":2,\"cpu").unwrap();
+        append(&path, 3);
+        let text = fs::read_to_string(&path).unwrap();
+        let readable: Vec<i64> = text.lines().filter_map(|l| serde_json::from_str::<HistoryRecord>(l).ok()).map(|r| r.ts).collect();
+        assert_eq!(readable, [1, 3]);
     }
 
     fn process(pid: u32, name: &str, cpu_usage: f32, memory_bytes: u64, io_bytes_per_sec: f64) -> ProcessInfo {

@@ -282,7 +282,10 @@ impl HistoryViewState {
 }
 
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, state: &mut HistoryViewState) {
-    let lang = store.read().language;
+    let (lang, save_error) = {
+        let r = store.read();
+        (r.language, r.history_error.clone())
+    };
     let ctx = ui.ctx().clone();
 
     if !state.loaded {
@@ -325,6 +328,12 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, state: &mut History
                         state.start_load(&ctx);
                     }
                 });
+
+                if let Some(error) = save_error {
+                    ui.add_space(6.0);
+                    let text = if lang == AppLanguage::English { "Could not write the history file" } else { "Không ghi được file lịch sử" };
+                    ui.label(RichText::new(format!("{text}: {error}")).color(ui.visuals().error_fg_color));
+                }
 
                 ui.add_space(12.0);
 
