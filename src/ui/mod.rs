@@ -172,9 +172,11 @@ impl eframe::App for PerfMonApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::store::{AppLanguage, BUFFER_CAPACITY};
+    use crate::alerts::Alert;
+    use crate::buffer::store::{AppLanguage, AppTheme, BUFFER_CAPACITY};
     use crate::buffer::RingBuffer;
-    use crate::utils::{DataPoint, DiskInfo, GpuInfo, GpuVendor, ProcessInfo};
+    use crate::leak::LeakSuspect;
+    use crate::utils::{DataPoint, DiskInfo, GpuInfo, GpuVendor, NetworkInterfaceInfo, ProcessInfo, ProcessTarget};
 
     fn fill(buf: &mut RingBuffer<DataPoint>) {
         for i in 0..400 {
@@ -206,6 +208,21 @@ mod tests {
             temperature_c: Some(38.0),
         }];
         store.disk_history.insert("C:\\".into(), RingBuffer::new(BUFFER_CAPACITY));
+        store.network_interfaces = vec![NetworkInterfaceInfo {
+            name: "Ethernet".into(),
+            rx_bytes_per_sec: 1200.0,
+            tx_bytes_per_sec: 340.0,
+            total_rx_bytes: 1 << 28,
+            total_tx_bytes: 1 << 26,
+        }];
+        let (mut eth_rx, mut eth_tx) = (RingBuffer::new(BUFFER_CAPACITY), RingBuffer::new(BUFFER_CAPACITY));
+        fill(&mut eth_rx);
+        fill(&mut eth_tx);
+        store.net_if_history.insert("Ethernet".into(), (eth_rx, eth_tx));
+        store.swap_total_bytes = 8 << 30;
+        store.swap_used.push(DataPoint::new(399.0, (2 << 30) as f64));
+        store.commit_total_bytes = 32 << 30;
+        store.commit_used_bytes = 12 << 30;
         let procs: Vec<ProcessInfo> = (1..200)
             .map(|pid| ProcessInfo {
                 pid,
@@ -229,6 +246,186 @@ mod tests {
         fill(&mut store.gpu_usage[0]);
         store.cpu_per_core.iter_mut().for_each(fill);
         store.disk_history.values_mut().for_each(fill);
+    }
+
+    fn populate_multi(store: &mut MetricStore) {
+        let long_gpu_name = "NVIDIA GeForce RTX 4090 Ti Super Ultra Extreme Edition 24 GB";
+        debug_assert_eq!(long_gpu_name.chars().count(), 60);
+        store.system_info.gpus = vec![
+            GpuInfo {
+                name: "RTX 4070".into(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_bytes: 12 << 30,
+                shared_ram_total_bytes: 16 << 30,
+            },
+            GpuInfo {
+                name: long_gpu_name.into(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_bytes: 0,
+                shared_ram_total_bytes: 0,
+            },
+        ];
+        store.init_gpu_buffers(2);
+        fill(&mut store.gpu_usage[0]);
+        fill(&mut store.gpu_temp[0]);
+        store.gpu_vram_used[0].push(DataPoint::new(399.0, (4 << 30) as f64));
+        store.gpu_shared_used[0] = 1 << 30;
+        fill(&mut store.gpu_power[0]);
+        fill(&mut store.gpu_clock[0]);
+        fill(&mut store.gpu_fan[0]);
+
+        store.disks = vec![
+            DiskInfo {
+                name: "System".into(),
+                mount_point: "C:\\".into(),
+                total_bytes: 500 << 30,
+                available_bytes: 200 << 30,
+                fs_type: "NTFS".into(),
+                is_removable: false,
+                drive_letter: Some("C:".into()),
+                active_time_pct: Some(12.0),
+                read_bytes_per_sec: 2048.0,
+                write_bytes_per_sec: 1024.0,
+                disk_type: "SSD".into(),
+                temperature_c: Some(40.0),
+            },
+            DiskInfo {
+                name: "Data".into(),
+                mount_point: "D:\\".into(),
+                total_bytes: 1000 << 30,
+                available_bytes: 600 << 30,
+                fs_type: "NTFS".into(),
+                is_removable: false,
+                drive_letter: Some("D:".into()),
+                active_time_pct: None,
+                read_bytes_per_sec: 512.0,
+                write_bytes_per_sec: 256.0,
+                disk_type: "HDD".into(),
+                temperature_c: None,
+            },
+            DiskInfo {
+                name: "Volume".into(),
+                mount_point: "Volume3".into(),
+                total_bytes: 0,
+                available_bytes: 0,
+                fs_type: "NTFS".into(),
+                is_removable: false,
+                drive_letter: None,
+                active_time_pct: Some(0.0),
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 0.0,
+                disk_type: "SSD".into(),
+                temperature_c: None,
+            },
+        ];
+        store.disk_history.clear();
+        for mount in ["C:\\", "D:\\"] {
+            let mut buf = RingBuffer::new(BUFFER_CAPACITY);
+            fill(&mut buf);
+            store.disk_history.insert(mount.into(), buf);
+        }
+
+        store.network_interfaces = vec![
+            NetworkInterfaceInfo {
+                name: "Ethernet".into(),
+                rx_bytes_per_sec: 2500.0,
+                tx_bytes_per_sec: 800.0,
+                total_rx_bytes: 1 << 30,
+                total_tx_bytes: 1 << 28,
+            },
+            NetworkInterfaceInfo {
+                name: "Wi-Fi".into(),
+                rx_bytes_per_sec: 5120.0,
+                tx_bytes_per_sec: 1024.0,
+                total_rx_bytes: 2 << 30,
+                total_tx_bytes: 512 << 20,
+            },
+            NetworkInterfaceInfo {
+                name: "vEthernet (WSL)".into(),
+                rx_bytes_per_sec: 320.0,
+                tx_bytes_per_sec: 128.0,
+                total_rx_bytes: 64 << 20,
+                total_tx_bytes: 32 << 20,
+            },
+        ];
+        store.net_if_history.clear();
+        for name in ["Ethernet", "Wi-Fi"] {
+            let (mut rx, mut tx) = (RingBuffer::new(BUFFER_CAPACITY), RingBuffer::new(BUFFER_CAPACITY));
+            fill(&mut rx);
+            fill(&mut tx);
+            store.net_if_history.insert(name.into(), (rx, tx));
+        }
+
+        store.swap_total_bytes = 0;
+        store.swap_used.clear();
+        store.commit_total_bytes = 0;
+        store.commit_used_bytes = 0;
+
+        store.alerts = std::collections::VecDeque::from([
+            Alert {
+                ts: 1_600_086_400,
+                title: "CPU is too hot".into(),
+                message: "CPU is at 95°C (limit 90°C).".into(),
+            },
+            Alert {
+                ts: 1_600_000_000,
+                title: "Drive is almost full".into(),
+                message: "C:\\ has only 4.00 GB free (4.0%).".into(),
+            },
+        ]);
+        store.leaks = vec![LeakSuspect {
+            target: ProcessTarget { pid: 42, start_time: 100 },
+            name: "leaky.exe".into(),
+            from_bytes: 512 << 20,
+            to_bytes: 2 << 30,
+            hours: 3.0,
+        }];
+    }
+
+    /// Writes every shape of every tab to UI_SNAPSHOT_DIR, to compare the UI before and after a refactor.
+    /// History is left out: it loads this computer's own records on a worker thread.
+    #[test]
+    #[ignore]
+    fn ui_snapshot() {
+        let dir = std::path::PathBuf::from(std::env::var("UI_SNAPSHOT_DIR").expect("set UI_SNAPSHOT_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(RwLock::new(MetricStore::new()));
+        let mut app = PerfMonApp::new(Arc::clone(&store), LhmClient::new());
+        let ctx = Context::default();
+        for state in ["empty", "single", "multi"] {
+            match state {
+                "single" => populate(&mut store.write()),
+                "multi" => populate_multi(&mut store.write()),
+                _ => {}
+            }
+            for theme in [AppTheme::Dark, AppTheme::Light] {
+                for lang in [AppLanguage::English, AppLanguage::Vietnamese] {
+                    for tab in [
+                        ActiveTab::Dashboard, ActiveTab::Cpu, ActiveTab::Memory, ActiveTab::Gpu, ActiveTab::Disk,
+                        ActiveTab::Network, ActiveTab::Processes, ActiveTab::Sensors, ActiveTab::Tools, ActiveTab::Settings,
+                    ] {
+                        {
+                            let mut s = store.write();
+                            (s.theme, s.language, s.active_tab) = (theme, lang, tab);
+                        }
+                        for width in [720.0, 1000.0, 1300.0, 1900.0] {
+                            let mut text = String::new();
+                            for _ in 0..2 { // the second frame is the settled layout
+                                let input = egui::RawInput {
+                                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 3000.0))),
+                                    time: Some(0.0),
+                                    ..Default::default()
+                                };
+                                let out = ctx.run(input, |ctx| app.draw(ctx));
+                                text = out.shapes.iter().map(|s| format!("{s:?}\n")).collect();
+                            }
+                            std::fs::write(dir.join(format!("{state}-{theme:?}-{lang:?}-{tab:?}-{width}.txt")), text).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        app.lhm_client.shutdown();
     }
 
     /// Every tab must draw without panicking, both before the first samples arrive and with data.
