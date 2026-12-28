@@ -1,5 +1,18 @@
 use eframe::egui::{self, Ui, Vec2};
 
+/// Page margin of the detail tabs (20 at the sides, 16 above and below).
+pub fn page<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::NONE
+        .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
+        .show(ui, add_contents)
+        .inner
+}
+
+/// `page` with a vertical scroll area inside.
+pub fn scroll_page<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    page(ui, |ui| egui::ScrollArea::vertical().show(ui, add_contents).inner)
+}
+
 pub fn column_width(available: f32, gap: f32, columns: usize) -> f32 {
     (available - gap * (columns.saturating_sub(1)) as f32) / columns.max(1) as f32
 }

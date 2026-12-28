@@ -204,29 +204,27 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, state: &mut ToolsVi
         }
     }
 
-    Frame::NONE
-        .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(tr(lang, "tools_title"))
-                    .color(theme::text_primary(&ctx))
-                    .strong()
-                    .size(theme::TYPE_KPI),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.sub_tab, ToolsSubTab::FileLock, tr(lang, "tab_file_lock"));
-                ui.selectable_value(&mut state.sub_tab, ToolsSubTab::Startup, tr(lang, "tab_startup"));
-                ui.selectable_value(&mut state.sub_tab, ToolsSubTab::Services, tr(lang, "tab_services"));
-            });
-            ui.add_space(12.0);
-
-            match state.sub_tab {
-                ToolsSubTab::FileLock => render_file_lock(ui, store, state, lang, &ctx),
-                ToolsSubTab::Startup => render_startup(ui, state, lang, &ctx),
-                ToolsSubTab::Services => render_services(ui, state, lang, &ctx),
-            }
+    components::page(ui, |ui| {
+        ui.label(
+            RichText::new(tr(lang, "tools_title"))
+                .color(theme::text_primary(&ctx))
+                .strong()
+                .size(theme::TYPE_KPI),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.sub_tab, ToolsSubTab::FileLock, tr(lang, "tab_file_lock"));
+            ui.selectable_value(&mut state.sub_tab, ToolsSubTab::Startup, tr(lang, "tab_startup"));
+            ui.selectable_value(&mut state.sub_tab, ToolsSubTab::Services, tr(lang, "tab_services"));
         });
+        ui.add_space(12.0);
+
+        match state.sub_tab {
+            ToolsSubTab::FileLock => render_file_lock(ui, store, state, lang, &ctx),
+            ToolsSubTab::Startup => render_startup(ui, state, lang, &ctx),
+            ToolsSubTab::Services => render_services(ui, state, lang, &ctx),
+        }
+    });
 
     render_confirm(&ctx, store, state, lang);
 }
@@ -339,17 +337,20 @@ fn render_file_lock(
             ui.add_space(8.0);
             ScrollArea::vertical().show(ui, |ui| {
                 for proc_info in &state.lock_results {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("[{}] {} ({})", proc_info.pid, proc_info.name, proc_info.app_type))
-                                .color(theme::text_primary(ctx)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    components::split_row(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("[{}] {} ({})", proc_info.pid, proc_info.name, proc_info.app_type))
+                                    .color(theme::text_primary(ctx)),
+                            );
+                        },
+                        |ui| {
                             if ui.button(tr(lang, "end_task")).clicked() {
                                 state.confirm = Some(Confirm::EndTask(proc_info.clone()));
                             }
-                        });
-                    });
+                        },
+                    );
                 }
             });
         });
@@ -506,23 +507,26 @@ fn render_services(
     let row_height = 30.0;
     ScrollArea::vertical().show_rows(ui, row_height, filtered.len(), |ui, row_range| {
         for svc in &filtered[row_range] {
-            ui.horizontal(|ui| {
-                let state_color = if svc.state == "Running" {
-                    theme::COLOR_GOOD
-                } else {
-                    theme::text_secondary(ctx)
-                };
-                let state_text = match svc.state.as_str() {
-                    "Running" if !is_en => "Đang chạy",
-                    "Stopped" if !is_en => "Đã dừng",
-                    "Paused" if !is_en => "Tạm dừng",
-                    "Other" if !is_en => "Khác",
-                    other => other,
-                };
-                ui.label(RichText::new(state_text).color(state_color).size(12.0));
-                ui.label(RichText::new(&svc.display_name).color(theme::text_primary(ctx)).strong());
-                ui.label(RichText::new(format!("({})", svc.name)).color(theme::text_secondary(ctx)).size(11.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            components::split_row(
+                ui,
+                |ui| {
+                    let state_color = if svc.state == "Running" {
+                        theme::COLOR_GOOD
+                    } else {
+                        theme::text_secondary(ctx)
+                    };
+                    let state_text = match svc.state.as_str() {
+                        "Running" if !is_en => "Đang chạy",
+                        "Stopped" if !is_en => "Đã dừng",
+                        "Paused" if !is_en => "Tạm dừng",
+                        "Other" if !is_en => "Khác",
+                        other => other,
+                    };
+                    ui.label(RichText::new(state_text).color(state_color).size(12.0));
+                    ui.label(RichText::new(&svc.display_name).color(theme::text_primary(ctx)).strong());
+                    ui.label(components::meta(ctx, format!("({})", svc.name)));
+                },
+                |ui| {
                     if svc.state == "Running" {
                         if ui.add_enabled(!busy, egui::Button::new(tr(lang, "stop"))).clicked() {
                             state.confirm = Some(Confirm::StopService(svc.clone()));
@@ -530,8 +534,8 @@ fn render_services(
                     } else if ui.add_enabled(!busy, egui::Button::new(tr(lang, "start"))).clicked() {
                         start_name = Some(svc.name.clone());
                     }
-                });
-            });
+                },
+            );
         }
     });
 

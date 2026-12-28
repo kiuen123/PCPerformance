@@ -497,6 +497,7 @@ mod tests {
             }
             for width in [320.0, 1200.0] {
                 let ctx = Context::default();
+                ctx.options_mut(|o| o.warn_on_id_clash = true); // off by default in release builds
                 let draw = || {
                     texts(&ctx, width, vec![], |ctx| {
                         CentralPanel::default().show(ctx, |ui| {

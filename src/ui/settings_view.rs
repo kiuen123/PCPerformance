@@ -1,6 +1,6 @@
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use eframe::egui::{self, Frame, RichText, ScrollArea, Ui};
+use eframe::egui::{self, RichText, Ui};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, AppTheme, MetricStore};
@@ -70,22 +70,18 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
         }
     }
 
-    Frame::NONE
-        .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
-        .show(ui, |ui| {
-            ScrollArea::vertical().show(ui, |ui| {
-                ui.label(
-                    RichText::new(tr(current_lang, "settings_title"))
-                        .color(theme::text_primary(&ctx))
-                        .size(theme::TYPE_KPI)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(if is_en { "Display preferences and Windows integration" } else { "Tùy chọn hiển thị và tích hợp Windows" })
-                        .color(theme::text_secondary(&ctx))
-                        .size(theme::TYPE_META),
-                );
-                ui.add_space(14.0);
+    components::scroll_page(ui, |ui| {
+        ui.label(
+            RichText::new(tr(current_lang, "settings_title"))
+                .color(theme::text_primary(&ctx))
+                .size(theme::TYPE_KPI)
+                .strong(),
+        );
+        ui.label(components::meta(
+            &ctx,
+            if is_en { "Display preferences and Windows integration" } else { "Tùy chọn hiển thị và tích hợp Windows" },
+        ));
+        ui.add_space(14.0);
 
                 components::card(ui, &ctx, |ui| {
                     // 1. Language
@@ -239,13 +235,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
                 }
 
                 ui.add_space(12.0);
-                ui.label(
-                    RichText::new(tr(current_lang, "mcp_hint"))
-                        .color(theme::text_secondary(&ctx))
-                        .size(theme::TYPE_META),
-                );
-            });
-        });
+                ui.label(components::meta(&ctx, tr(current_lang, "mcp_hint")));
+    });
 }
 
 fn alerts_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
@@ -350,7 +341,7 @@ fn overlay_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut Ap
 }
 
 fn card_title(ui: &mut Ui, ctx: &egui::Context, title: &str) {
-    ui.label(RichText::new(title).color(theme::text_primary(ctx)).size(theme::TYPE_TITLE).strong());
+    ui.label(components::title(ctx, title));
     ui.add_space(10.0);
 }
 
@@ -367,13 +358,16 @@ fn setting_row(
     caption: &str,
     control: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).color(theme::text_primary(ctx)).size(theme::TYPE_BODY).strong());
-            ui.label(RichText::new(caption).color(theme::text_secondary(ctx)).size(theme::TYPE_META));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
-    });
+    components::split_row(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.label(components::body(ctx, title).strong());
+                ui.label(components::meta(ctx, caption));
+            });
+        },
+        control,
+    );
 }
 
 #[cfg(test)]

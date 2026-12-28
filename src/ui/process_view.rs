@@ -130,10 +130,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    Frame::NONE
-        .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
+    components::page(ui, |ui| {
+        ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{} ({})", tr(lang, "running_processes"), processes.len()))
@@ -157,14 +155,13 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         store.write().process_tree_view = tree_view;
                     }
                 });
-                ui.label(
-                    RichText::new(match lang {
+                ui.label(components::meta(
+                    &ctx,
+                    match lang {
                         AppLanguage::English => "Right-click a row for End Task, End Tree, Priority, or Open Location",
                         AppLanguage::Vietnamese => "Nhấp chuột phải vào một dòng để kết thúc tác vụ, kết thúc cây, đổi ưu tiên hoặc mở vị trí tệp",
-                    })
-                        .color(theme::text_secondary(&ctx))
-                        .size(theme::TYPE_META),
-                );
+                    },
+                ));
                 if !action_error.is_empty() {
                     ui.label(RichText::new(&action_error).color(ui.visuals().error_fg_color).size(theme::TYPE_META));
                 }
@@ -399,8 +396,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                     w_store.process_action_error.clear();
                     w_store.pending_process_actions.push(act);
                 }
-            });
         });
+    });
 
     confirm_end(ui.ctx(), store, &processes, lang);
 }

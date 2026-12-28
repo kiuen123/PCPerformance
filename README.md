@@ -55,3 +55,19 @@ running app or from LibreHardwareMonitor.
 ```powershell
 cargo test
 ```
+
+## UI structure
+
+`src/ui/` is split into three layers:
+
+- `components/`: pure drawing blocks (cards, charts, bars, text styles, layout helpers, confirmation dialog) with no dependency on `MetricStore`.
+- `panels/`: Dashboard cards (`AlertsPanel`, `CpuPanel`, `RamPanel`, `GpuPanel`, `DiskPanel`, `NetworkPanel`, `TopProcessesPanel`). Each exposes `from_store(&MetricStore)` for a short read lock and `show(&self, &mut Ui)` for rendering.
+- `*_view.rs` and `dashboard.rs`: page layout, state and actions wired to the layers above.
+
+To capture deterministic UI shape snapshots before and after refactoring, set `UI_SNAPSHOT_DIR` (and optionally `UI_SNAPSHOT_STATE` to `empty`, `single` or `multi` to run states separately):
+
+```powershell
+$env:UI_SNAPSHOT_DIR = "target/ui-snapshots/after"
+$env:UI_SNAPSHOT_STATE = "multi" # optional
+cargo test --locked ui_snapshot -- --ignored
+```
