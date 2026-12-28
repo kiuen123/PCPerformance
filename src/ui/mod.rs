@@ -176,8 +176,9 @@ mod tests {
     use crate::alerts::Alert;
     use crate::buffer::store::{AppLanguage, AppTheme, BUFFER_CAPACITY};
     use crate::buffer::RingBuffer;
+    use crate::collector::lhm_client::{BatterySensor, DiskSensor, FanSensor, GpuSensor, LhmSnapshot, SensorSource, VoltageSensor};
     use crate::leak::LeakSuspect;
-    use crate::utils::{DataPoint, DiskInfo, GpuInfo, GpuVendor, NetworkInterfaceInfo, ProcessInfo, ProcessTarget};
+    use crate::utils::{DataPoint, DiskInfo, GpuInfo, GpuVendor, NetworkInterfaceInfo, PortEntry, ProcessInfo, ProcessTarget};
 
     fn fill(buf: &mut RingBuffer<DataPoint>) {
         for i in 0..400 {
@@ -381,6 +382,40 @@ mod tests {
             to_bytes: 2 << 30,
             hours: 3.0,
         }];
+
+        store.process_action_error = "Access denied".into();
+        store.ports = (0..3)
+            .map(|i| PortEntry {
+                protocol: if i == 0 { "UDP" } else { "TCP" }.into(),
+                local_addr: "127.0.0.1".into(),
+                local_port: 8080 + i,
+                remote_addr: "10.0.0.2".into(),
+                remote_port: 443,
+                state: "ESTABLISHED".into(),
+                pid: 100 + i as u32,
+                process_name: format!("server{i}.exe"),
+            })
+            .collect();
+        let disk = |name: &str, life_pct, warn_temp| DiskSensor {
+            name: name.into(),
+            temp: 45.0,
+            life_pct,
+            total_read_gb: Some(1200.0),
+            total_written_gb: Some(3400.0),
+            power_on_hours: Some(9000.0),
+            available_spare_pct: life_pct,
+            warn_temp,
+        };
+        store.lhm_sensors = LhmSnapshot {
+            source: SensorSource::Helper,
+            memory_temp: Some(41.5),
+            fans: (0..3).map(|i| FanSensor { name: format!("Fan {i}"), hardware: "Board".into(), rpm: 900.0 * i as f64 }).collect(),
+            voltages: vec![VoltageSensor { name: "+12V".into(), hardware: "Board".into(), volts: 12.096 }],
+            gpus: vec![GpuSensor { name: "GPU".into(), load: Some(30.0), temp: 61.0, power: 120.0, clock: 1800.0, fan_pct: Some(40.0), fan_rpm: 1300.0 }],
+            // Good, worn, hot, and one without wear data
+            disks: vec![disk("NVMe", Some(97.0), None), disk("Old", Some(5.0), None), disk("Hot", Some(90.0), Some(40.0)), DiskSensor { name: "HDD".into(), temp: 35.0, ..Default::default() }],
+            battery: Some(BatterySensor { name: "Battery".into(), charge_pct: Some(80.0), charge_rate_w: Some(-12.5), voltage_v: Some(11.4) }),
+        };
     }
 
     /// Writes every shape of every tab to UI_SNAPSHOT_DIR, to compare the UI before and after a refactor.
