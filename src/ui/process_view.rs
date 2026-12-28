@@ -5,7 +5,7 @@ use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore, ProcessSortColumn};
 use crate::collector::{process, system_tools};
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::ui::translation::tr;
 use crate::utils::{format_bytes, format_throughput, NetworkUnit, ProcessAction, ProcessInfo, ProcessPriority, ProcessTarget};
 
@@ -99,7 +99,7 @@ fn confirm_end(ctx: &egui::Context, store: &RwLock<MetricStore>, processes: &[Pr
             tr(lang, "end_task"),
         )
     };
-    let Some(accepted) = widgets::confirm(ctx, "process_confirm", question, &details, action_label, is_en) else { return };
+    let Some(accepted) = components::confirm(ctx, "process_confirm", question, &details, action_label, is_en) else { return };
     ctx.data_mut(|d| d.remove::<EndRequest>(end_request_id()));
     if accepted {
         let mut w_store = store.write();

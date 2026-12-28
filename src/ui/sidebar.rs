@@ -7,7 +7,7 @@ use parking_lot::RwLock;
 use crate::buffer::store::{ActiveTab, AppLanguage, MetricStore};
 use crate::buffer::RingBuffer;
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::{format_throughput, DataPoint};
 
 pub fn render_sidebar(ui: &mut egui::Ui, store: &Arc<RwLock<MetricStore>>) {
@@ -252,7 +252,7 @@ fn render_spark_nav(
 
     // Mini live filled area sparkline on left
     let spark_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.top() + 8.0), Vec2::new(54.0, 28.0));
-    widgets::paint_mini_area_in_rect(painter, spark_rect, buf, color, theme::track_color(ctx), y_bounds);
+    components::paint_mini_area_in_rect(painter, spark_rect, buf, color, theme::track_color(ctx), y_bounds);
 
     // Label + live value on right
     let title_galley = painter.layout_no_wrap(

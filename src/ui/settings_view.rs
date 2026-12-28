@@ -7,7 +7,7 @@ use crate::buffer::store::{AppLanguage, AppTheme, MetricStore};
 use crate::collector::system_tools;
 use crate::settings::{AppSettings, TrayMetric};
 use crate::ui::translation::tr;
-use crate::ui::{poll_job, spawn_job, theme, widgets};
+use crate::ui::{poll_job, spawn_job, theme, components};
 use crate::utils::NetworkUnit;
 
 /// Cached Task Manager replacement state; reading or changing it runs a process.
@@ -62,7 +62,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
                 "Ctrl+Shift+Esc sẽ mở ứng dụng này với mọi người dùng trên máy. Hãy tắt tùy chọn này trước khi xóa ứng dụng, nếu không Task Manager sẽ không mở được nữa.",
             )
         };
-        if let Some(accepted) = widgets::confirm(&ctx, "taskmgr_confirm", question, details, tr(current_lang, "replace_taskmgr_enable"), is_en) {
+        if let Some(accepted) = components::confirm(&ctx, "taskmgr_confirm", question, details, tr(current_lang, "replace_taskmgr_enable"), is_en) {
             taskmgr.confirming = false;
             if accepted {
                 taskmgr.start_toggle(&ctx, false, is_en);
@@ -87,7 +87,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
                 );
                 ui.add_space(14.0);
 
-                widgets::card(ui, &ctx, |ui| {
+                components::card(ui, &ctx, |ui| {
                     // 1. Language
                     setting_row(
                         ui,
@@ -250,7 +250,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, taskmgr: &mut Taskm
 
 fn alerts_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
     let alerts = &mut settings.alerts;
-    widgets::card(ui, ctx, |ui| {
+    components::card(ui, ctx, |ui| {
         card_title(ui, ctx, if is_en { "Alerts" } else { "Cảnh báo" });
         switch_row(
             ui,
@@ -300,7 +300,7 @@ fn alerts_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut App
 }
 
 fn tray_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
-    widgets::card(ui, ctx, |ui| {
+    components::card(ui, ctx, |ui| {
         card_title(ui, ctx, if is_en { "Notification area" } else { "Khay hệ thống" });
         switch_row(
             ui,
@@ -336,7 +336,7 @@ fn tray_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSe
 }
 
 fn overlay_card(ui: &mut Ui, ctx: &egui::Context, is_en: bool, settings: &mut AppSettings) {
-    widgets::card(ui, ctx, |ui| {
+    components::card(ui, ctx, |ui| {
         card_title(ui, ctx, if is_en { "Small window" } else { "Cửa sổ nhỏ" });
         switch_row(
             ui,

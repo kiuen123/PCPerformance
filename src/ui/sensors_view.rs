@@ -5,7 +5,7 @@ use parking_lot::RwLock;
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::collector::lhm_client::{health, DiskHealth, SensorSource, HOURS_PER_YEAR};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 
 pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let (snap, lang) = {
@@ -50,7 +50,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         SensorSource::HelperBlocked => "sensors_blocked",
                         _ => "sensors_empty",
                     };
-                    widgets::card(ui, &ctx, |ui| {
+                    components::card(ui, &ctx, |ui| {
                         ui.label(
                             RichText::new(tr(lang, empty_key))
                                 .color(theme::text_secondary(&ctx))
@@ -209,7 +209,7 @@ fn sensor_section(
     subtitle: &str,
     content: impl FnOnce(&mut Ui),
 ) {
-    widgets::card(ui, ctx, |ui| {
+    components::card(ui, ctx, |ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new(title).color(theme::text_primary(ctx)).size(theme::TYPE_TITLE).strong());
             ui.label(RichText::new(subtitle).color(theme::text_secondary(ctx)).size(theme::TYPE_META));

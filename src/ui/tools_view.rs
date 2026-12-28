@@ -8,7 +8,7 @@ use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::collector::file_lock::{self, LockReport, LockingProcess};
 use crate::collector::system_tools;
 use crate::ui::translation::tr;
-use crate::ui::{poll_job, spawn_job, theme, widgets};
+use crate::ui::{poll_job, spawn_job, theme, components};
 use crate::utils::{ProcessAction, ProcessTarget, ServiceEntry, StartupEntry};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -258,7 +258,7 @@ fn render_confirm(
         ),
     };
 
-    match widgets::confirm(ctx, "tools_confirm", question, &details, action_label, is_en) {
+    match components::confirm(ctx, "tools_confirm", question, &details, action_label, is_en) {
         Some(true) => {}
         Some(false) => {
             state.confirm = None;

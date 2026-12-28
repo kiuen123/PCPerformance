@@ -1,10 +1,10 @@
-﻿use std::sync::Arc;
+use std::sync::Arc;
 use eframe::egui::{self, Frame, RichText, ScrollArea, Ui, Vec2};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::{format_bytes, format_throughput, NetworkUnit};
 
 /// Windows 11 Task Manager style Disk Performance view.
@@ -40,7 +40,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
         .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
         .show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
-                widgets::hero_header(
+                components::hero_header(
                     ui,
                     &ctx,
                     tr(lang, "disk"),
@@ -50,8 +50,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 ui.add_space(12.0);
 
                 // Active time hero area chart
-                widgets::card(ui, &ctx, |ui| {
-                    widgets::area_sparkline(ui, &disk_hist, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 170.0), Some((0.0, 100.0)), true);
+                components::card(ui, &ctx, |ui| {
+                    components::area_sparkline(ui, &disk_hist, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 170.0), Some((0.0, 100.0)), true);
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if is_en { "Active time over recent 120 seconds (0 to 100%)" } else { "Thời gian hoạt động trong 120 giây gần nhất (0 đến 100%)" })
@@ -67,26 +67,26 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 let half_w = (ui.available_width() - spacing) / 2.0;
                 ui.horizontal(|ui| {
                     ui.allocate_ui(Vec2::new(half_w, 130.0), |ui| {
-                        widgets::card(ui, &ctx, |ui| {
+                        components::card(ui, &ctx, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(tr(lang, "read_speed")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format_throughput(read_bps, NetworkUnit::Auto)).color(theme::COLOR_ACCENT_SOFT).size(theme::TYPE_TITLE).strong());
                                 });
                             });
-                            widgets::area_sparkline(ui, &read_hist, theme::COLOR_ACCENT_SOFT, Vec2::new(ui.available_width(), 64.0), None, false);
+                            components::area_sparkline(ui, &read_hist, theme::COLOR_ACCENT_SOFT, Vec2::new(ui.available_width(), 64.0), None, false);
                         });
                     });
                     ui.add_space(spacing);
                     ui.allocate_ui(Vec2::new(half_w, 130.0), |ui| {
-                        widgets::card(ui, &ctx, |ui| {
+                        components::card(ui, &ctx, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(tr(lang, "write_speed")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format_throughput(write_bps, NetworkUnit::Auto)).color(theme::COLOR_ACCENT).size(theme::TYPE_TITLE).strong());
                                 });
                             });
-                            widgets::area_sparkline(ui, &write_hist, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 64.0), None, false);
+                            components::area_sparkline(ui, &write_hist, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 64.0), None, false);
                         });
                     });
                 });
@@ -103,7 +103,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                             let pct = if disk.total_bytes > 0 { (used as f64 / disk.total_bytes as f64) * 100.0 } else { 0.0 };
                             let letter = disk.drive_letter.as_deref().unwrap_or(&disk.mount_point);
                             ui.allocate_ui(Vec2::new(col_w, 128.0), |ui| {
-                                widgets::card(ui, &ctx, |ui| {
+                                components::card(ui, &ctx, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(format!("{} {} ({})", tr(lang, "disk"), ci * cols + j, letter)).color(theme::text_primary(&ctx)).size(theme::TYPE_TITLE).strong());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -111,7 +111,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                         });
                                     });
                                     ui.add_space(6.0);
-                                    widgets::usage_bar(ui, tr(lang, "disk_capacity"), used, disk.total_bytes, theme::color_for_percent(pct));
+                                    components::usage_bar(ui, tr(lang, "disk_capacity"), used, disk.total_bytes, theme::color_for_percent(pct));
                                     ui.add_space(4.0);
                                     let smart_txt = disk.temperature_c.map(|t| format!(" | SMART {:.0} °C", t)).unwrap_or_default();
                                     ui.label(

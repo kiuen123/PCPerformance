@@ -23,7 +23,7 @@ mod sensors_view;
 mod settings_view;
 mod tools_view;
 mod translation;
-mod widgets;
+mod components;
 
 /// Viewport of the small always-on-top window.
 pub fn overlay_id() -> egui::ViewportId {
@@ -397,6 +397,10 @@ mod tests {
                 "single" => populate(&mut store.write()),
                 "multi" => populate_multi(&mut store.write()),
                 _ => {}
+            }
+            // One state per process lets the three of them run side by side
+            if std::env::var("UI_SNAPSHOT_STATE").is_ok_and(|only| only != state) {
+                continue;
             }
             for theme in [AppTheme::Dark, AppTheme::Light] {
                 for lang in [AppLanguage::English, AppLanguage::Vietnamese] {

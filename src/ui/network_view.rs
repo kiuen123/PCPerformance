@@ -4,7 +4,7 @@ use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::{format_bytes, format_throughput};
 
 /// Windows 11 Task Manager style Network Performance view with dual area sparklines & port lookup.
@@ -29,7 +29,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut S
         .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
         .show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
-                widgets::hero_header(
+                components::hero_header(
                     ui,
                     &ctx,
                     tr(lang, "network"),
@@ -43,27 +43,27 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut S
                 let half_w = (ui.available_width() - spacing) / 2.0;
                 ui.horizontal(|ui| {
                     ui.allocate_ui(Vec2::new(half_w, 160.0), |ui| {
-                        widgets::card(ui, &ctx, |ui| {
+                        components::card(ui, &ctx, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(tr(lang, "rx_rate")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format_throughput(rx_rate, net_unit)).color(theme::COLOR_ACCENT_SOFT).size(theme::TYPE_TITLE).strong());
                                 });
                             });
-                            widgets::area_sparkline(ui, &rx_data, theme::COLOR_ACCENT_SOFT, Vec2::new(ui.available_width(), 94.0), None, false);
+                            components::area_sparkline(ui, &rx_data, theme::COLOR_ACCENT_SOFT, Vec2::new(ui.available_width(), 94.0), None, false);
                             ui.label(RichText::new(if is_en { "Incoming rate (90s)" } else { "Tốc độ tải xuống (90 giây)" }).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                         });
                     });
                     ui.add_space(spacing);
                     ui.allocate_ui(Vec2::new(half_w, 160.0), |ui| {
-                        widgets::card(ui, &ctx, |ui| {
+                        components::card(ui, &ctx, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(tr(lang, "tx_rate")).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format_throughput(tx_rate, net_unit)).color(theme::COLOR_ACCENT).size(theme::TYPE_TITLE).strong());
                                 });
                             });
-                            widgets::area_sparkline(ui, &tx_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 94.0), None, false);
+                            components::area_sparkline(ui, &tx_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 94.0), None, false);
                             ui.label(RichText::new(if is_en { "Outgoing rate (90s)" } else { "Tốc độ tải lên (90 giây)" }).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                         });
                     });
@@ -72,7 +72,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut S
                 ui.add_space(12.0);
 
                 // Adapters
-                widgets::card(ui, &ctx, |ui| {
+                components::card(ui, &ctx, |ui| {
                     ui.label(RichText::new(tr(lang, "net_adapters")).color(theme::text_primary(&ctx)).size(theme::TYPE_TITLE).strong());
                     ui.label(RichText::new(if is_en { "Interfaces with observed traffic" } else { "Các giao diện có lưu lượng hoạt động" }).color(theme::text_secondary(&ctx)).size(theme::TYPE_META));
                     ui.add_space(8.0);
@@ -99,7 +99,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, port_filter: &mut S
                 ui.add_space(12.0);
 
                 // Active Ports lookup
-                widgets::card(ui, &ctx, |ui| {
+                components::card(ui, &ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(tr(lang, "ports_title")).color(theme::text_primary(&ctx)).size(theme::TYPE_TITLE).strong());
                         ui.add_space(12.0);

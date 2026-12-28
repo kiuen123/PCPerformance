@@ -1,10 +1,10 @@
-﻿use std::sync::Arc;
+use std::sync::Arc;
 use eframe::egui::{self, Frame, RichText, ScrollArea, Ui, Vec2};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::{format_frequency, format_temperature};
 
 /// Windows 11 Task Manager style CPU Performance view with hero filled chart and per-core sparklines.
@@ -35,12 +35,12 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
         .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
         .show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
-                widgets::hero_header(ui, &ctx, "CPU", &cpu_name, &format!("{:.1}%", cpu_pct));
+                components::hero_header(ui, &ctx, "CPU", &cpu_name, &format!("{:.1}%", cpu_pct));
                 ui.add_space(12.0);
 
                 // Hero Filled Area Chart
-                widgets::card(ui, &ctx, |ui| {
-                    widgets::area_sparkline(ui, &cpu_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 210.0), Some((0.0, 100.0)), true);
+                components::card(ui, &ctx, |ui| {
+                    components::area_sparkline(ui, &cpu_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 210.0), Some((0.0, 100.0)), true);
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if is_en { "Utilization over recent 120 seconds (0 to 100%)" } else { "Mức sử dụng trong 120 giây gần nhất (0 đến 100%)" })
@@ -52,7 +52,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 ui.add_space(12.0);
 
                 // Task Manager style bottom stat grid
-                widgets::card(ui, &ctx, |ui| {
+                components::card(ui, &ctx, |ui| {
                     let cols = if ui.available_width() >= 640.0 { 5 } else { 2 };
                     let w = (ui.available_width() - 12.0 * (cols - 1) as f32) / cols as f32;
                     let stats = [
@@ -66,7 +66,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         ui.horizontal(|ui| {
                             for (i, (lbl, val, cap)) in chunk.iter().enumerate() {
                                 ui.allocate_ui(Vec2::new(w, 54.0), |ui| {
-                                    widgets::stat_cell(ui, &ctx, lbl, val, cap);
+                                    components::stat_cell(ui, &ctx, lbl, val, cap);
                                 });
                                 if i < chunk.len() - 1 {
                                     ui.add_space(12.0);
@@ -79,7 +79,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 ui.add_space(12.0);
 
                 // Logical Processors mini area sparklines grid (like Windows Task Manager)
-                widgets::card(ui, &ctx, |ui| {
+                components::card(ui, &ctx, |ui| {
                     ui.label(RichText::new(tr(lang, "per_core")).color(theme::text_primary(&ctx)).size(theme::TYPE_TITLE).strong());
                     ui.label(
                         RichText::new(if is_en { "Live utilization per logical processor" } else { "Biểu đồ tải trực tiếp từng luồng xử lý" })
@@ -106,7 +106,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                                 ui.label(RichText::new(format!("{:.0}%", val)).color(theme::text_primary(&ctx)).size(theme::TYPE_META).strong());
                                             });
                                         });
-                                        widgets::area_sparkline(ui, d, theme::color_for_percent(val), Vec2::new(col_w, 42.0), Some((0.0, 100.0)), false);
+                                        components::area_sparkline(ui, d, theme::color_for_percent(val), Vec2::new(col_w, 42.0), Some((0.0, 100.0)), false);
                                     });
                                 });
                                 if j < chunk.len() - 1 {

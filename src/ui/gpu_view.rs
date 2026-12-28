@@ -1,10 +1,10 @@
-﻿use std::sync::Arc;
+use std::sync::Arc;
 use eframe::egui::{self, Frame, RichText, ScrollArea, Ui, Vec2};
 use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::{format_bytes, format_power, format_temperature, DataPoint};
 
 /// Windows 11 Task Manager style GPU Performance view.
@@ -50,11 +50,11 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
             ScrollArea::vertical().show(ui, |ui| {
                 for (i, (name, vram_total, load, usage_data, temp, vram_used, power, clock, fan)) in gpu_snaps.iter().enumerate() {
                     let load_text = load.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "N/A".to_string());
-                    widgets::hero_header(ui, &ctx, &format!("GPU {}", i), name, &load_text);
+                    components::hero_header(ui, &ctx, &format!("GPU {}", i), name, &load_text);
                     ui.add_space(12.0);
 
-                    widgets::card(ui, &ctx, |ui| {
-                        widgets::area_sparkline(ui, usage_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 200.0), Some((0.0, 100.0)), true);
+                    components::card(ui, &ctx, |ui| {
+                        components::area_sparkline(ui, usage_data, theme::COLOR_ACCENT, Vec2::new(ui.available_width(), 200.0), Some((0.0, 100.0)), true);
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(if is_en { "3D core utilization over recent 120 seconds" } else { "Mức tải nhân GPU trong 120 giây gần nhất" })
@@ -65,7 +65,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
 
                     ui.add_space(12.0);
 
-                    widgets::card(ui, &ctx, |ui| {
+                    components::card(ui, &ctx, |ui| {
                         let cols = if ui.available_width() >= 600.0 { 4 } else { 2 };
                         let w = (ui.available_width() - 12.0 * (cols - 1) as f32) / cols as f32;
                         let stats = [
@@ -78,7 +78,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                             ui.horizontal(|ui| {
                                 for (j, (lbl, val, cap)) in chunk.iter().enumerate() {
                                     ui.allocate_ui(Vec2::new(w, 54.0), |ui| {
-                                        widgets::stat_cell(ui, &ctx, lbl, val, cap);
+                                        components::stat_cell(ui, &ctx, lbl, val, cap);
                                     });
                                     if j < chunk.len() - 1 {
                                         ui.add_space(12.0);
@@ -90,10 +90,10 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
 
                     ui.add_space(12.0);
 
-                    widgets::card(ui, &ctx, |ui| {
+                    components::card(ui, &ctx, |ui| {
                         match *vram_used {
                             Some(used) if *vram_total > 0 => {
-                                widgets::usage_bar(ui, tr(lang, "vram_title"), used, *vram_total, theme::COLOR_ACCENT_VIOLET);
+                                components::usage_bar(ui, tr(lang, "vram_title"), used, *vram_total, theme::COLOR_ACCENT_VIOLET);
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(format!("{} / {}", format_bytes(used), format_bytes(*vram_total)))

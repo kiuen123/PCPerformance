@@ -6,7 +6,7 @@ use parking_lot::RwLock;
 use crate::buffer::RingBuffer;
 use crate::buffer::store::{ActiveTab, AppLanguage, MetricStore};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::{format_bytes, format_frequency, format_temperature, format_throughput, DataPoint};
 
 // Distinct dual-series network colors (RX Blue, TX Green)
@@ -144,7 +144,7 @@ fn cpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
@@ -189,7 +189,7 @@ fn cpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
         });
 
         ui.add_space(6.0);
-        widgets::labeled_area_chart(
+        components::labeled_area_chart(
             ui,
             &cpu_hist,
             theme::COLOR_ACCENT,
@@ -243,7 +243,7 @@ fn ram_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(lang, "memory"))
@@ -261,7 +261,7 @@ fn ram_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
             });
         });
         ui.add_space(6.0);
-        widgets::labeled_area_chart(
+        components::labeled_area_chart(
             ui,
             &ram_hist,
             theme::COLOR_ACCENT_VIOLET,
@@ -270,7 +270,7 @@ fn ram_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
             ["100%", "50%", "0%"],
         );
         ui.add_space(8.0);
-        widgets::flat_bar(ui, &ctx, ram_pct, theme::color_for_percent(ram_pct), 4.0);
+        components::flat_bar(ui, &ctx, ram_pct, theme::color_for_percent(ram_pct), 4.0);
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
@@ -332,7 +332,7 @@ fn ram_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         });
                     }
                 });
-                widgets::flat_bar(ui, &ctx, swap_pct, theme::color_for_percent(swap_pct), 3.0);
+                components::flat_bar(ui, &ctx, swap_pct, theme::color_for_percent(swap_pct), 3.0);
                 let swap_val = if swap_total > 0 {
                     format!("{} / {}", format_bytes(swap_used), format_bytes(swap_total))
                 } else if is_en {
@@ -363,7 +363,7 @@ fn ram_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         });
                     }
                 });
-                widgets::flat_bar(ui, &ctx, commit_pct, theme::color_for_percent(commit_pct), 3.0);
+                components::flat_bar(ui, &ctx, commit_pct, theme::color_for_percent(commit_pct), 3.0);
                 let commit_val = if commit_total > 0 {
                     format!("{} / {}", format_bytes(commit_used), format_bytes(commit_total))
                 } else {
@@ -404,7 +404,7 @@ fn gpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         if gpus.is_empty() {
             ui.label(
                 RichText::new(tr(lang, "gpu"))
@@ -498,7 +498,7 @@ fn gpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                     });
 
                     ui.add_space(4.0);
-                    widgets::labeled_area_chart(
+                    components::labeled_area_chart(
                         ui,
                         g_hist,
                         theme::COLOR_ACCENT,
@@ -550,7 +550,7 @@ fn gpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                     ui.label(RichText::new(vram_pct.map_or("N/A".to_string(), |p| format!("{:.0}%", p))).color(vram_col).size(theme::TYPE_META).strong());
                                 });
                             });
-                            widgets::flat_bar(ui, &ctx, vram_pct.unwrap_or(0.0), vram_col, 4.0);
+                            components::flat_bar(ui, &ctx, vram_pct.unwrap_or(0.0), vram_col, 4.0);
                             ui.label(RichText::new(vram_val).color(theme::text_primary(&ctx)).size(theme::TYPE_META));
                         });
                         ui.vertical(|ui| {
@@ -567,7 +567,7 @@ fn gpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                     ui.label(RichText::new(format!("{:.0}%", shared_pct)).color(shared_col).size(theme::TYPE_META).strong());
                                 });
                             });
-                            widgets::flat_bar(ui, &ctx, shared_pct, shared_col, 4.0);
+                            components::flat_bar(ui, &ctx, shared_pct, shared_col, 4.0);
                             ui.label(RichText::new(shared_val).color(theme::text_primary(&ctx)).size(theme::TYPE_META));
                         });
                     });
@@ -579,7 +579,7 @@ fn gpu_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         draw_gpu_inner(ui);
                     });
                 } else {
-                    widgets::sub_card(ui, &ctx, inner_w, draw_gpu_inner);
+                    components::sub_card(ui, &ctx, inner_w, draw_gpu_inner);
                     if gi + 1 < gpus.len() {
                         ui.add_space(10.0);
                     }
@@ -608,7 +608,7 @@ fn disk_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let is_en = lang == AppLanguage::English;
 
     let d_gap = 10.0_f32;
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(lang, "disk"))
@@ -674,7 +674,7 @@ fn disk_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 let cap_col = theme::color_for_percent(cap_pct);
-                                widgets::sub_card(ui, &ctx, d_w, |ui| {
+                                components::sub_card(ui, &ctx, d_w, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(title)
@@ -692,7 +692,7 @@ fn disk_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                         });
                                     });
                                     ui.add_space(4.0);
-                                    widgets::labeled_area_chart(
+                                    components::labeled_area_chart(
                                         ui,
                                         &disk_hists[di],
                                         theme::COLOR_ACCENT_SOFT,
@@ -701,7 +701,7 @@ fn disk_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                         ["100%", "50%", "0%"],
                                     );
                                     ui.add_space(6.0);
-                                    widgets::flat_bar(ui, &ctx, cap_pct, cap_col, 3.0);
+                                    components::flat_bar(ui, &ctx, cap_pct, cap_col, 3.0);
                                     ui.add_space(4.0);
                                     let cap_bytes_text = format!(
                                         "{} / {}",
@@ -784,7 +784,7 @@ fn network_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(lang, "network"))
@@ -835,7 +835,7 @@ fn network_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         let max_v = max_v.max(1024.0);
 
                         ui.allocate_ui(Vec2::new(n_w, 138.0), |ui| {
-                            widgets::sub_card(ui, &ctx, n_w, |ui| {
+                            components::sub_card(ui, &ctx, n_w, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(trim_name(&iface.name, 30))
@@ -859,7 +859,7 @@ fn network_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                                     });
                                 });
                                 ui.add_space(4.0);
-                                widgets::dual_line_chart(
+                                components::dual_line_chart(
                                     ui,
                                     rx_s,
                                     NET_RX_COLOR,
@@ -909,7 +909,7 @@ fn top_processes_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if is_en { "Top Processes" } else { "Tiến trình tải cao" })
@@ -973,7 +973,7 @@ fn top_processes_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         ui.label(RichText::new(val_text).color(col).size(theme::TYPE_BODY).strong());
                     });
                 });
-                widgets::flat_bar(ui, &ctx, pct, col, 3.0);
+                components::flat_bar(ui, &ctx, pct, col, 3.0);
                 ui.add_space(5.0);
             }
         };
@@ -1023,7 +1023,7 @@ fn alerts_panel(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>, gap: f32) {
     let ctx = ui.ctx().clone();
     let is_en = lang == AppLanguage::English;
 
-    widgets::bento_card(ui, &ctx, |ui| {
+    components::bento_card(ui, &ctx, |ui| {
         let secondary = |text: String| RichText::new(text).color(theme::text_secondary(&ctx)).size(theme::TYPE_BODY);
         let primary = |text: String| RichText::new(text).color(theme::text_primary(&ctx)).size(theme::TYPE_BODY);
 

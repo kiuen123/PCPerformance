@@ -4,7 +4,7 @@ use parking_lot::RwLock;
 
 use crate::buffer::store::{AppLanguage, MetricStore};
 use crate::ui::translation::tr;
-use crate::ui::{theme, widgets};
+use crate::ui::{theme, components};
 use crate::utils::format_bytes;
 
 /// Windows 11 Task Manager style Memory Performance view.
@@ -27,7 +27,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
         .inner_margin(egui::Margin { left: 20, right: 20, top: 16, bottom: 16 })
         .show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
-                widgets::hero_header(
+                components::hero_header(
                     ui,
                     &ctx,
                     tr(lang, "memory"),
@@ -36,8 +36,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                 );
                 ui.add_space(12.0);
 
-                widgets::card(ui, &ctx, |ui| {
-                    widgets::area_sparkline(ui, &ram_data, theme::COLOR_ACCENT_VIOLET, Vec2::new(ui.available_width(), 220.0), Some((0.0, 100.0)), true);
+                components::card(ui, &ctx, |ui| {
+                    components::area_sparkline(ui, &ram_data, theme::COLOR_ACCENT_VIOLET, Vec2::new(ui.available_width(), 220.0), Some((0.0, 100.0)), true);
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if is_en { "Memory usage over recent 120 seconds (0 to 100%)" } else { "Mức dùng RAM trong 120 giây gần nhất (0 đến 100%)" })
@@ -48,7 +48,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
 
                 ui.add_space(12.0);
 
-                widgets::card(ui, &ctx, |ui| {
+                components::card(ui, &ctx, |ui| {
                     let cols = if ui.available_width() >= 560.0 { 4 } else { 2 };
                     let w = (ui.available_width() - 12.0 * (cols - 1) as f32) / cols as f32;
                     let stats = [
@@ -61,7 +61,7 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
                         ui.horizontal(|ui| {
                             for (i, (lbl, val, cap)) in chunk.iter().enumerate() {
                                 ui.allocate_ui(Vec2::new(w, 54.0), |ui| {
-                                    widgets::stat_cell(ui, &ctx, lbl, val, cap);
+                                    components::stat_cell(ui, &ctx, lbl, val, cap);
                                 });
                                 if i < chunk.len() - 1 {
                                     ui.add_space(12.0);
@@ -73,8 +73,8 @@ pub fn render(ui: &mut Ui, store: &Arc<RwLock<MetricStore>>) {
 
                 ui.add_space(12.0);
 
-                widgets::card(ui, &ctx, |ui| {
-                    widgets::usage_bar(ui, tr(lang, "ram_allocation"), ram_used, ram_total, theme::COLOR_ACCENT_VIOLET);
+                components::card(ui, &ctx, |ui| {
+                    components::usage_bar(ui, tr(lang, "ram_allocation"), ram_used, ram_total, theme::COLOR_ACCENT_VIOLET);
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(if is_en { "Share of physical RAM allocated to system and apps" } else { "Tỷ lệ RAM vật lý đã cấp phát cho hệ thống và ứng dụng" })

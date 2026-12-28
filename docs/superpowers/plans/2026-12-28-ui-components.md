@@ -162,7 +162,7 @@ fn ui_snapshot() {
 ```
 
 - [ ] **Step 3: Chụp baseline hai lần từ code chưa sửa**, vào `target/ui-snapshots/before` và `target/ui-snapshots/before2`.
-  Expected: 480 file mỗi thư mục, `diff -rq` giữa hai thư mục không in gì.
+  Expected: 480 file mỗi thư mục, `diff -rq` giữa hai thư mục không in gì. Mỗi trạng thái chụp bằng một tiến trình riêng (`UI_SNAPSHOT_STATE=empty|single|multi`), chạy song song; bản gốc và bản sau phải chụp cùng cách.
 - [ ] **Step 4: Kiểm tra dữ liệu mẫu thật sự hiện ra.** `grep -l "No network adapters active"` chỉ khớp file `empty-*-English-Dashboard-*`; các file `multi-*-English-Dashboard-*` có đủ `Recent alerts`, `Memory keeps growing`, `Disabled / 0 B`, `3 drives`, `Temp N/A`.
 - [ ] **Step 5: Thử độ nhạy.** Đổi tạm một `add_space(6.0)` trong `cpu_panel` thành `7.0`, chạy `VERIFY`, phải thấy khác; hoàn lại và thấy `SAME`.
 - [ ] **Step 6: Commit** `test: add UI shape snapshots for refactoring`
